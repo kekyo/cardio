@@ -2505,6 +2505,11 @@ namespace internal {
     io_uring_ring_state(const io_uring_ring_state&) = delete;
     io_uring_ring_state& operator=(const io_uring_ring_state&) = delete;
 
+    inline auto find_operation(const void* key) noexcept {
+      return std::find_if(operations.begin(), operations.end(),
+          [key](const auto& operation) { return operation.get() == key; });
+    }
+
     inline void drain_event_fd() noexcept {
       auto value = std::uint64_t{};
       while (true) {
@@ -2542,9 +2547,7 @@ namespace internal {
         io_uring_ring_state& ring, const ::io_uring_cqe& cqe,
         std::vector<scheduled_continuation>& continuations,
         std::vector<std::shared_ptr<io_uring_operation_state>>& retired) {
-      const auto* key = ::io_uring_cqe_get_data(&cqe);
-      auto position = std::find_if(ring.operations.begin(), ring.operations.end(),
-          [key](const auto& operation) { return operation.get() == key; });
+      auto position = ring.find_operation(::io_uring_cqe_get_data(&cqe));
       if (position == ring.operations.end()) return;
 
       auto completion = io_uring_completion{cqe.res, cqe.flags};

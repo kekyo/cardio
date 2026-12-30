@@ -134,7 +134,8 @@ else
 GIO_TEST_BINS :=
 endif
 ifeq ($(UNAME_S),Linux)
-IO_URING_TEST_BINS := $(IO_URING_TEST_BIN)
+IO_URING_CONFIG_BINS := $(BUILD_DIR)/cardio_io_uring_no_exceptions $(BUILD_DIR)/cardio_io_uring_no_supplemental
+IO_URING_TEST_BINS := $(IO_URING_TEST_BIN) $(IO_URING_CONFIG_BINS)
 else
 IO_URING_TEST_BINS :=
 endif
@@ -246,6 +247,11 @@ $(IO_URING_TEST_BIN): $(IO_URING_TEST_SRC) include/cardio.h tests/test_helpers.h
 	$(CXX) $(CXXOPT) $(IO_URING_CXXFLAGS) $< -o $@ -Wl,--wrap=io_uring_submit $(IO_URING_LDLIBS)
 
 ifeq ($(UNAME_S),Linux)
+$(BUILD_DIR)/cardio_io_uring_no_exceptions: IO_URING_CXXFLAGS += -fno-exceptions
+$(BUILD_DIR)/cardio_io_uring_no_supplemental: IO_URING_CXXFLAGS += -DCARDIO_WITH_SUPPLEMENTAL=0
+$(IO_URING_CONFIG_BINS): tests/io_uring/config.cpp include/cardio.h tests/test_helpers.h Makefile | $(BUILD_DIR)
+	$(CXX) $(CXXOPT) $(IO_URING_CXXFLAGS) $< -o $@ $(IO_URING_LDLIBS)
+
 .PHONY: bench-io-uring
 bench-io-uring: $(BUILD_DIR)/io_uring_bench
 	$< $(BENCH_ARGS)
