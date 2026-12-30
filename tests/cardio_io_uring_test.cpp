@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -765,6 +766,86 @@ static void sync_failure_does_not_repeat_the_write() {
   close_fd(fds[0]);
 }
 
+struct tcp_pair {
+  int reader;
+  int writer;
+
+  tcp_pair() {
+    auto address = sockaddr_in{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto* addr = reinterpret_cast<sockaddr*>(&address);
+    socklen_t size = sizeof(address);
+    auto listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listener >= 0);
+    CHECK_EQ(::bind(listener, addr, size), 0);
+    CHECK_EQ(::listen(listener, 1), 0);
+    CHECK_EQ(::getsockname(listener, addr, &size), 0);
+    writer = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(writer >= 0);
+    CHECK_EQ(::connect(writer, addr, size), 0);
+    reader = ::accept(listener, nullptr, nullptr);
+    CHECK(reader >= 0);
+    close_fd(listener);
+  }
+
+  ~tcp_pair() {
+    close_fd(reader);
+    close_fd(writer);
+  }
+};
+
+static void send_and_wait_retains_storage_through_release() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  tcp_pair sockets;
+  auto data = std::make_shared<std::string>(16384, 'A');
+  auto weak = std::weak_ptr(data);
+  auto sent = cardio::io_urings::send_zc_and_wait(io, sockets.writer, data);
+  data.reset();
+  if (!sent.is_ready()) CHECK(!weak.expired());
+  host.park();
+  CHECK(sent.is_ready());
+  CHECK(weak.expired());
+  try {
+    const auto n = *sent.try_result();
+    CHECK(n && n <= 16384);
+    auto received = std::string(n, ' ');
+    CHECK_EQ(::recv(sockets.reader, received.data(), n, MSG_WAITALL), static_cast<ssize_t>(n));
+    CHECK_EQ(received, std::string(n, 'A'));
+  } catch (const std::system_error& e) {
+    if (e.code().value() != EINVAL && e.code().value() != EOPNOTSUPP) throw;
+    std::puts("SEND_ZC TCP: SKIP (unsupported)");
+  }
+
+  cardio::cancellation_source source;
+  CHECK(source.cancel());
+  auto canceled = cardio::io_urings::send_zc_and_wait(
+      io, sockets.writer, std::make_shared<std::string>("never"), source.get_cancellation());
+  check_canceled(canceled);
+}
+
+static void sends_survive_dropped_handles_and_dispatcher_shutdown() {
+  cardio::io_uring io;
+  for (bool park : {false, true}) {
+    tcp_pair sockets;
+    auto data = std::make_shared<std::string>(8192, 'B');
+    auto weak = std::weak_ptr(data);
+    {
+      cardio::dispatcher_group group;
+      test_dispatcher_host host(group);
+      (void)cardio::io_urings::send_zc_and_wait(io, sockets.writer, data);
+      data.reset();
+      if (park) {
+        group.shutdown();
+        host.park();
+        CHECK(weak.expired());
+      }
+    }
+    CHECK(weak.expired());
+  }
+}
+
 static void submit_io_uring_returns_completion_fields() {
   test_dispatcher_host dispatcher;
   cardio::io_uring io;
@@ -920,6 +1001,8 @@ int main() {
   linked_operations_stop_on_failure_and_short_io();
   write_all_syncs_only_after_the_last_byte();
   sync_failure_does_not_repeat_the_write();
+  send_and_wait_retains_storage_through_release();
+  sends_survive_dropped_handles_and_dispatcher_shutdown();
   submit_io_uring_returns_completion_fields();
   submit_converts_completion_result();
   submit_io_uring_with_already_canceled_signal_fails();
