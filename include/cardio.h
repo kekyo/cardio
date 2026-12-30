@@ -2695,7 +2695,8 @@ namespace internal {
 
     inline std::vector<scheduled_continuation> collect_ready(
         dispatcher* owner,
-        const snapshot& snapshot) {
+        const snapshot& snapshot,
+        std::vector<std::shared_ptr<io_uring_operation_state>>& retired) {
       auto continuations = std::vector<scheduled_continuation>{};
 
       for (auto index = std::size_t{0}; index < snapshot.poll_fds.size();
@@ -2727,14 +2728,12 @@ namespace internal {
               ::io_uring_cqe_get_data(cqe));
           auto operation_owner = take_operation(ring, operation);
           if (operation_owner && operation_owner->complete) {
-#if CARDIO_HAS_EXCEPTIONS
-            operation_owner->cancellation_registration_.reset();
-#endif
             auto scheduled = operation_owner->complete(
                 io_uring_completion{cqe->res, cqe->flags});
             if (scheduled) {
               continuations.push_back(scheduled);
             }
+            retired.push_back(std::move(operation_owner));
           }
           ::io_uring_cqe_seen(&ring->ring, cqe);
         }
@@ -3615,6 +3614,9 @@ private:
 
   inline bool collect_ready_wait_snapshot(wait_snapshot& wait_snapshot) {
 #if CARDIO_WITH_LINUX_IO_URING
+    // Releasing a deadline registration can unregister a timer and take
+    // mutex_ again. Retire operations only after leaving the critical section.
+    auto retired = std::vector<std::shared_ptr<internal::io_uring_operation_state>>{};
     auto external_continuations =
         std::vector<internal::scheduled_continuation>{};
 #endif
@@ -3628,7 +3630,7 @@ private:
           fd_waits_.collect_ready(this, wait_snapshot.fd_snapshot);
 #if CARDIO_WITH_LINUX_IO_URING
       auto io_uring_continuations =
-          io_uring_waits_.collect_ready(this, wait_snapshot.io_uring_snapshot);
+          io_uring_waits_.collect_ready(this, wait_snapshot.io_uring_snapshot, retired);
 #endif
 #elif CARDIO_HAS_WIN32_HANDLE
       auto ready_continuations =
@@ -10237,12 +10239,11 @@ private:
 #if CARDIO_HAS_EXCEPTIONS
       if (cancellation_signal != nullptr) {
         (void)cancellation_signal->try_register_callback(
-            [target = &current, promise_state, operation] {
-              operation->cancellation_registration_.reset();
+            [target = &current, promise_state, weak = std::weak_ptr(operation)] {
               auto scheduled = internal::scheduled_continuation{};
               if (internal::try_complete_canceled(*promise_state, scheduled)) {
                 internal::enqueue_continuation(scheduled);
-                target->cancel_io_uring_operation(operation);
+                target->cancel_io_uring_operation(weak.lock());
               }
             },
             operation->cancellation_registration_);

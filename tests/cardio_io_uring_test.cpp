@@ -608,6 +608,18 @@ static void a_short_submit_never_replays_the_suffix() {
   CHECK_EQ(read_file_contents(file.fd), "intact");
 }
 
+static void completing_a_batch_disarms_its_deadline() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  auto limit = cardio::cancellations::timeout(60000);
+  auto entries = std::array<io_uring_sqe, 2>{};
+  for (auto& sqe : entries) io_uring_prep_nop(&sqe);
+  auto result = io.submit_batch(entries, limit.get_cancellation());
+  host.park();
+  CHECK_EQ(result.try_result()->at(1).result, 0);
+  CHECK(!limit.get_cancellation().is_cancellation_requested());
+}
+
 static void batch_cancellation_drains_pending_io() {
   test_dispatcher_host host;
   cardio::io_uring io;
@@ -903,6 +915,7 @@ int main() {
   batch_members_can_be_awaited_individually();
   batches_reject_incomplete_preparation_and_excess_entries();
   a_short_submit_never_replays_the_suffix();
+  completing_a_batch_disarms_its_deadline();
   batch_cancellation_drains_pending_io();
   linked_operations_stop_on_failure_and_short_io();
   write_all_syncs_only_after_the_last_byte();
