@@ -124,6 +124,9 @@ static void files(cardio::dispatcher_host& host, cardio::io_uring& io,
   measure("write+sync", 1, bytes, rounds, [&] {
     finish(host, write_sync(io, fd, data));
   });
+  measure("write+sync-linked", 1, bytes, rounds, [&] {
+    finish(host, ur::write_all_and_sync(io, fd, data));
+  });
 }
 
 struct socket_handle {

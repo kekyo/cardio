@@ -19,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -29,11 +30,15 @@
 
 #if CARDIO_WITH_LINUX_IO_URING
 static bool fail_next_submit;
+static const rlimit* restore_file_limit;
 static unsigned submissions;
 
 extern "C" int __real_io_uring_submit(::io_uring*);
 extern "C" int __wrap_io_uring_submit(::io_uring* ring) {
   ++submissions;
+  if (restore_file_limit && submissions == 2) {
+    CHECK_EQ(::setrlimit(RLIMIT_FSIZE, restore_file_limit), 0);
+  }
   if (std::exchange(fail_next_submit, false)) return -EIO;
   return __real_io_uring_submit(ring);
 }
@@ -682,6 +687,72 @@ static void linked_operations_stop_on_failure_and_short_io() {
 #endif
 }
 
+static cardio::promise<void> expect_write_failure(
+    cardio::promise<void> task, int error) {
+  try {
+    co_await task;
+    CHECK(false);
+  } catch (const cardio::canceled_exception&) {
+    CHECK_EQ(error, ECANCELED);
+  } catch (const std::system_error& e) {
+    CHECK_EQ(e.code().value(), error);
+  }
+}
+
+static void write_all_syncs_only_after_the_last_byte() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  auto file = make_temp_file("");
+  const auto text = std::string("abcdefghi");
+  auto data = std::as_bytes(std::span(text));
+  // Limit the first write to three bytes. Restore the original soft limit
+  // on the next submission, after the first completion has arrived.
+  rlimit saved{};
+  CHECK_EQ(::getrlimit(RLIMIT_FSIZE, &saved), 0);
+  auto limit = saved;
+  limit.rlim_cur = 3;
+  submissions = 0;
+  restore_file_limit = &saved;
+  CHECK_EQ(::setrlimit(RLIMIT_FSIZE, &limit), 0);
+  auto written = cardio::io_urings::write_all_and_sync(io, file.fd, data);
+  host.park();
+  CHECK_EQ(::setrlimit(RLIMIT_FSIZE, &saved), 0);
+  restore_file_limit = nullptr;
+  CHECK(written.try_result());
+  CHECK_EQ(submissions, 2u);
+  CHECK_EQ(read_file_contents(file.fd), text);
+
+  submissions = 0;
+  auto sync = cardio::io_urings::write_all_and_sync(io, file.fd, {}, IORING_FSYNC_DATASYNC);
+  host.park();
+  CHECK(sync.try_result());
+  CHECK_EQ(submissions, 1u);
+  cardio::cancellation_source source;
+  CHECK(source.cancel());
+  auto canceled = expect_write_failure(cardio::io_urings::write_all_and_sync(
+      io, file.fd, data, source.get_cancellation()), ECANCELED);
+  host.park();
+  CHECK(canceled.try_result());
+  CHECK_EQ(read_file_contents(file.fd), text);
+}
+
+static void sync_failure_does_not_repeat_the_write() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  int fds[2];
+  CHECK_EQ(::pipe(fds), 0);
+  const auto text = std::string("once");
+  auto failed = expect_write_failure(cardio::io_urings::write_all_and_sync(
+      io, fds[1], std::as_bytes(std::span(text))), EINVAL);
+  host.park();
+  CHECK(failed.try_result());
+  close_fd(fds[1]);
+  char buffer[32]{};
+  CHECK_EQ(::read(fds[0], buffer, sizeof(buffer)), 4);
+  CHECK_EQ(std::string(buffer, 4), text);
+  close_fd(fds[0]);
+}
+
 static void submit_io_uring_returns_completion_fields() {
   test_dispatcher_host dispatcher;
   cardio::io_uring io;
@@ -834,6 +905,8 @@ int main() {
   a_short_submit_never_replays_the_suffix();
   batch_cancellation_drains_pending_io();
   linked_operations_stop_on_failure_and_short_io();
+  write_all_syncs_only_after_the_last_byte();
+  sync_failure_does_not_repeat_the_write();
   submit_io_uring_returns_completion_fields();
   submit_converts_completion_result();
   submit_io_uring_with_already_canceled_signal_fails();

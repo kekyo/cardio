@@ -13766,6 +13766,60 @@ namespace io_urings {
           cancellation_signal);
     }
 
+    inline promise<void> write_all_and_sync_impl(
+        io_uring& io, int fd, std::span<const std::byte> buffer,
+        unsigned flags, cancellation signal) {
+      // After a short linked write (e.g. RLIMIT_FSIZE), the CQE can report
+      // bytes written while the descriptor still has its original offset.
+      // Snapshot it before issuing any I/O so a retry cannot overwrite data.
+      const auto start = buffer.empty() ? off_t{0} : ::lseek(fd, 0, SEEK_CUR);
+      const auto size = buffer.size();
+      auto entries = std::array<::io_uring_sqe, 2>{};
+      ::io_uring_prep_fsync(&entries[1], fd, flags);
+      do {
+        const auto count = static_cast<unsigned>(std::min<std::size_t>(
+            buffer.size(), std::numeric_limits<int>::max()));
+        ::io_uring_prep_write(&entries[0], fd, buffer.data(), count,
+                              current_file_offset);
+        // The last write and fsync share a submission. Empty input still
+        // synchronizes prior writes on the descriptor.
+        auto group = std::span<const ::io_uring_sqe>(entries);
+        if (buffer.empty()) group = group.last(1);
+        if (count < buffer.size()) group = group.first(1);
+        auto pending = io.submit_linked(group, signal);
+        const auto& results = co_await pending;
+        if (count != 0) {
+          const auto written = ::cardio::internal::io_uring_size_result(results.front());
+          if (written == 0 || written > count) {
+            ::cardio::internal::fail_system_error(EIO, "cardio: invalid write progress");
+          }
+          buffer = buffer.subspan(written);
+          if (written < count) {
+            const auto mode = ::fcntl(fd, F_GETFL);
+            if (mode < 0) {
+              ::cardio::internal::fail_system_error(errno, "cardio: F_GETFL failed");
+            }
+            if (!(mode & O_APPEND)) {
+              const auto advanced = size - buffer.size();
+              if (start < 0 || advanced > static_cast<std::uint64_t>(
+                      std::numeric_limits<off_t>::max() - start)) {
+                ::cardio::internal::fail_system_error(EIO, "cardio: unknown write position");
+              }
+              const auto next = start + static_cast<off_t>(advanced);
+              if (::lseek(fd, next, SEEK_SET) != next) {
+                ::cardio::internal::fail_system_error(EIO, "cardio: cannot resume write");
+              }
+            }
+          }
+          if (group.size() == 1) continue;
+          // A short write can break the soft link. Only the remaining
+          // suffix may be written again, even when fsync failed.
+          if (written < count && results.back().result == -ECANCELED) continue;
+        }
+        ::cardio::internal::io_uring_void_result(results.back());
+      } while (!buffer.empty());
+    }
+
     inline promise<void> fsync_impl(
         io_uring& io,
         int fd,
@@ -14049,6 +14103,43 @@ namespace io_urings {
         buffer,
         internal::current_file_offset,
         &cancellation);
+  }
+#endif
+
+  /**
+   * Writes the entire buffer at the current file offset and synchronizes fd.
+   *
+   * @param io Queue with space for a write and a sync in one submission.
+   * @param fd Writable file descriptor. Serialize use of its file offset.
+   * @param buffer Borrowed source bytes. Keep them and fd valid until completion.
+   * @param flags fsync flags, e.g. IORING_FSYNC_DATASYNC for a data-only sync.
+   * @param signal Best-effort cancellation in exception-enabled builds.
+   * @return Promise that succeeds only after all bytes and the sync complete.
+   *
+   * @remarks Empty input still runs fsync. Positive short writes advance
+   *   through the buffer. Errors and cancellation can leave data on disk.
+   */
+  inline promise<void> write_all_and_sync(
+      io_uring& io, int fd, std::span<const std::byte> buffer,
+      unsigned flags = 0, cancellation signal = {}) {
+    if (fd < 0) return internal::reject_negative_fd<void>(fd);
+    return internal::write_all_and_sync_impl(io, fd, buffer, flags, std::move(signal));
+  }
+
+#if CARDIO_HAS_EXCEPTIONS
+  /**
+   * Writes and synchronizes at the current offset with cancellation support.
+   *
+   * @param io Queue used for both operations.
+   * @param fd Writable descriptor with exclusive access to its file offset.
+   * @param buffer Source bytes, borrowed until completion.
+   * @param signal Best-effort cancellation signal.
+   * @return Promise with the same semantics as the flags overload.
+   */
+  inline promise<void> write_all_and_sync(
+      io_uring& io, int fd, std::span<const std::byte> buffer,
+      cancellation signal) {
+    return write_all_and_sync(io, fd, buffer, 0, std::move(signal));
   }
 #endif
 
