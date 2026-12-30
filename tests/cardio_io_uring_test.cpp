@@ -624,6 +624,64 @@ static void batch_cancellation_drains_pending_io() {
   close_fd(fds[1]);
 }
 
+static void linked_operations_stop_on_failure_and_short_io() {
+  test_dispatcher_host host;
+  cardio::io_uring io(4);
+  auto file = make_temp_file("old");
+  auto write = [&](io_uring_sqe* sqe) { io_uring_prep_write(sqe, file.fd, "new", 3, 0); };
+  auto sync = [&](io_uring_sqe* sqe) { io_uring_prep_fsync(sqe, file.fd, 0); };
+  submissions = 0;
+  auto done = io.submit_linked(write, sync);
+  CHECK_EQ(submissions, 1u);
+  host.park();
+  CHECK_EQ(done.try_result()->at(0).result, 3);
+  CHECK_EQ(done.try_result()->at(1).result, 0);
+  CHECK_EQ(read_file_contents(file.fd), "new");
+
+  auto overwrite = [&](io_uring_sqe* sqe) { io_uring_prep_write(sqe, file.fd, "bad", 3, 0); };
+  auto failed = io.submit_linked(io_uring_prep_nop, [](io_uring_sqe* sqe) {
+    io_uring_prep_fsync(sqe, -1, 0);
+  }, overwrite);
+  char buffer[8]{};
+  auto short_io = io.submit_linked([&](io_uring_sqe* sqe) {
+    io_uring_prep_read(sqe, file.fd, buffer, sizeof(buffer), 0);
+  }, overwrite);
+  auto unrelated = io.submit_batch(io_uring_prep_nop);
+  host.park();
+  CHECK_EQ(failed.try_result()->at(0).result, 0);
+  CHECK_EQ(failed.try_result()->at(1).result, -EBADF);
+  CHECK_EQ(failed.try_result()->at(2).result, -ECANCELED);
+  CHECK_EQ(short_io.try_result()->at(0).result, 3);
+  CHECK_EQ(short_io.try_result()->at(1).result, -ECANCELED);
+  CHECK_EQ(unrelated.try_result()->at(0).result, 0);
+  CHECK_EQ(read_file_contents(file.fd), "new");
+
+  cardio::io_uring small(1);
+  auto too_large = small.submit_linked(overwrite, sync);
+  try {
+    (void)too_large.try_result();
+    CHECK(false);
+  } catch (const std::system_error& error) {
+    CHECK_EQ(error.code().value(), EBUSY);
+  }
+  auto after = small.submit_batch(io_uring_prep_nop);
+  host.park();
+  CHECK_EQ(after.try_result()->at(0).result, 0);
+  CHECK_EQ(read_file_contents(file.fd), "new");
+
+  auto entries = std::array<io_uring_sqe, 2>{};
+  overwrite(&entries[0]);
+  sync(&entries[1]);
+  entries[0].flags = IOSQE_IO_LINK;
+  auto invalid = io.submit_linked(entries);
+  check_invalid_argument(invalid);
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+  entries[0].flags = IOSQE_CQE_SKIP_SUCCESS;
+  auto skipped = io.submit_batch(entries);
+  check_invalid_argument(skipped);
+#endif
+}
+
 static void submit_io_uring_returns_completion_fields() {
   test_dispatcher_host dispatcher;
   cardio::io_uring io;
@@ -775,6 +833,7 @@ int main() {
   batches_reject_incomplete_preparation_and_excess_entries();
   a_short_submit_never_replays_the_suffix();
   batch_cancellation_drains_pending_io();
+  linked_operations_stop_on_failure_and_short_io();
   submit_io_uring_returns_completion_fields();
   submit_converts_completion_result();
   submit_io_uring_with_already_canceled_signal_fails();

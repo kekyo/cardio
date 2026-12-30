@@ -2406,6 +2406,7 @@ namespace internal {
   struct io_uring_submission {
     std::shared_ptr<io_uring_operation_state> operation;
     ::io_uring_sqe* slot = nullptr;
+    bool link_next = false;
   };
 
   struct io_uring_ring_state {
@@ -2609,6 +2610,7 @@ namespace internal {
         ring->operations[previous + i] = operation;
         request.slot = ::io_uring_get_sqe(&ring->ring);
         *request.slot = entries[i];
+        if (request.link_next) request.slot->flags |= IOSQE_IO_LINK;
         ::io_uring_sqe_set_data(request.slot, operation.get());
       }
 
@@ -10322,11 +10324,12 @@ private:
   template <typename MakeHandler>
   inline void submit_group(
       std::span<const ::io_uring_sqe> entries,
-      const cancellation& signal, MakeHandler make_handler) {
+      const cancellation& signal, bool linked, MakeHandler make_handler) {
     auto& current = internal::require_current_dispatcher();
     auto requests = std::vector<internal::io_uring_submission>(entries.size());
     for (std::size_t i = 0; i < entries.size(); ++i) {
       validate_single_shot(entries[i]);
+      requests[i].link_next = linked && i + 1 < entries.size();
       auto& operation = requests[i].operation;
       operation = std::make_shared<internal::io_uring_operation_state>();
       operation->complete = make_handler(i);
@@ -10336,7 +10339,8 @@ private:
   }
 
   inline promise<completions> submit_all(
-      std::span<const ::io_uring_sqe> entries, const cancellation& signal) {
+      std::span<const ::io_uring_sqe> entries, const cancellation& signal,
+      bool linked) {
     if (entries.empty()) return resolved(completions{});
 #if CARDIO_HAS_EXCEPTIONS
     try {
@@ -10346,7 +10350,7 @@ private:
       auto state = result.state_;
       state->value.emplace(entries.size());
       auto remaining = std::make_shared<std::size_t>(entries.size());
-      submit_group(entries, signal, [&](std::size_t index) {
+      submit_group(entries, signal, linked, [&](std::size_t index) {
         return [state, remaining, index](io_uring_completion cqe) {
           // The dispatcher serializes CQE collection, including the
           // synthetic cancellations of an unsubmitted suffix.
@@ -10365,14 +10369,14 @@ private:
   }
 
   template <typename... Prepare>
-  inline promise<completions> prepare_group(Prepare&&... prepare) {
+  inline promise<completions> prepare_group(bool linked, Prepare&&... prepare) {
 #if CARDIO_HAS_EXCEPTIONS
     try {
 #endif
       auto entries = std::array<::io_uring_sqe, sizeof...(Prepare)>{};
       auto index = std::size_t{0};
       (std::invoke(prepare, &entries[index++]), ...);
-      return submit_all(entries, {});
+      return submit_all(entries, {}, linked);
 #if CARDIO_HAS_EXCEPTIONS
     } catch (...) {
       return rejected<completions>();
@@ -10438,7 +10442,7 @@ public:
    */
   inline promise<std::vector<io_uring_completion>> submit_batch(
       std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
-    return submit_all(entries, signal);
+    return submit_all(entries, signal, false);
   }
 
   /**
@@ -10452,7 +10456,7 @@ public:
     requires (std::is_invocable_v<Prepare&, ::io_uring_sqe*> && ...)
   inline promise<std::vector<io_uring_completion>> submit_batch(
       Prepare&&... prepare) {
-    return prepare_group(std::forward<Prepare>(prepare)...);
+    return prepare_group(false, std::forward<Prepare>(prepare)...);
   }
 
   /**
@@ -10471,7 +10475,7 @@ public:
     try {
       signal.throw_if_cancellation_requested();
 #endif
-      submit_group(entries, signal, [&](std::size_t index) {
+      submit_group(entries, signal, false, [&](std::size_t index) {
         return [state = results[index].state_](io_uring_completion cqe) {
           state->value.emplace(cqe);
           state->completed.store(true, std::memory_order_release);
@@ -10484,6 +10488,36 @@ public:
     }
 #endif
     return results;
+  }
+
+  /**
+   * Submits a single chain of operations using IOSQE_IO_LINK.
+   *
+   * @param entries Single-shot SQEs subject to the submit_batch requirements.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @return Results in submission order, including the original error or
+   *   short transfer and -ECANCELED for skipped operations.
+   *
+   * @remarks The chain must fit in one submission. Earlier side effects
+   *   are not rolled back on failure. Check every result, including lengths.
+   */
+  inline promise<std::vector<io_uring_completion>> submit_linked(
+      std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
+    return submit_all(entries, signal, true);
+  }
+
+  /**
+   * Prepares and submits a single chain using IOSQE_IO_LINK.
+   *
+   * @tparam Prepare Callable types accepting an io_uring_sqe pointer.
+   * @param prepare Synchronous preparation callbacks in execution order.
+   * @return All results in input order, as for the prepared SQE overload.
+   */
+  template <typename... Prepare>
+    requires (std::is_invocable_v<Prepare&, ::io_uring_sqe*> && ...)
+  inline promise<std::vector<io_uring_completion>> submit_linked(
+      Prepare&&... prepare) {
+    return prepare_group(true, std::forward<Prepare>(prepare)...);
   }
 
   /**
