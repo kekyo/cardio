@@ -2438,6 +2438,7 @@ namespace internal {
     dispatcher* owner = nullptr;
 #if CARDIO_HAS_EXCEPTIONS
     cancellation_registration cancellation_registration_;
+    bool canceled_before_submit = false;
 #endif
   };
 
@@ -2608,17 +2609,15 @@ namespace internal {
     // uses SQPOLL. A short submit leaves its unconsumed suffix in the SQ.
     // Replace that suffix before any later submit can issue it, then flush
     // the inert entries separately so counts always refer to this group.
-    static inline void flush_discarded(io_uring_ring_state& ring) {
-      if (ring.discarded == 0) return;
+    static inline int flush_discarded(io_uring_ring_state& ring) {
+      if (ring.discarded == 0) return 0;
       const auto count = ::io_uring_submit(&ring.ring);
-      fail_if_liburing_failed(count, "cardio: flushing discarded SQEs failed");
+      if (count < 0) return count;
       ring.discarded -= static_cast<unsigned>(count);
-      if (ring.discarded != 0) {
-        fail_system_error(EBUSY, "cardio: io_uring SQ is busy");
-      }
+      return ring.discarded == 0 ? 0 : -EBUSY;
     }
 
-    inline void submit_operations(
+    inline int submit_operations(
         dispatcher* owner,
         const std::shared_ptr<io_uring_ring_state>& ring,
         std::span<const ::io_uring_sqe> entries,
@@ -2627,9 +2626,17 @@ namespace internal {
         fail_logic_error(
             "cardio: io_uring is already attached to another dispatcher");
       }
-      flush_discarded(*ring);
+#if CARDIO_HAS_EXCEPTIONS
+      // A different park() worker can run the cancellation callback
+      // between registering it and acquiring the dispatcher lock here.
+      for (const auto& request : requests) {
+        if (request.operation->canceled_before_submit) throw canceled_exception();
+      }
+#endif
+      const auto flushed = flush_discarded(*ring);
+      if (flushed < 0) return flushed;
       if (::io_uring_sq_space_left(&ring->ring) < entries.size()) {
-        fail_system_error(EBUSY, "cardio: io_uring SQ is full");
+        return -EBUSY;
       }
 
       // Finish all potentially throwing bookkeeping before reserving SQEs.
@@ -2662,7 +2669,7 @@ namespace internal {
 
       const auto count = ::io_uring_submit(&ring->ring);
       const auto accepted = count > 0 ? static_cast<unsigned>(count) : 0u;
-      if (accepted == requests.size()) return;
+      if (accepted == requests.size()) return count;
 
       ring->discarded = static_cast<unsigned>(requests.size()) - accepted;
       for (std::size_t i = accepted; i < requests.size(); ++i) {
@@ -2679,8 +2686,9 @@ namespace internal {
       ring->operations.resize(previous + accepted);
       if (!accepted) {
         remove_empty_rings();
-        fail_liburing_error(count < 0 ? count : -EIO, "cardio: io_uring_submit failed");
+        return count < 0 ? count : -EIO;
       }
+      return count;
     }
 
     inline bool submit_cancel_operation(
@@ -2701,7 +2709,9 @@ namespace internal {
       };
       auto sqe = ::io_uring_sqe{};
       ::io_uring_prep_cancel(&sqe, operation.get(), 0);
-      submit_operations(owner, ring, {&sqe, 1}, {&cancel, 1});
+      // Cancellation is advisory. The original request still owns its
+      // buffer and will produce its own completion if submission fails.
+      if (submit_operations(owner, ring, {&sqe, 1}, {&cancel, 1}) < 0) return false;
       if (operation->send) operation->send->cancel_requested = true;
       return true;
     }
@@ -4255,7 +4265,9 @@ private:
     auto notify_native_wait = false;
     {
       auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
-      io_uring_waits_.submit_operations(this, ring, entries, requests);
+      internal::fail_if_liburing_failed(
+          io_uring_waits_.submit_operations(this, ring, entries, requests),
+          "cardio: io_uring_submit failed");
       notify_native_wait = should_notify_native_wait_from_current_thread();
     }
     condition_.notify_one();
@@ -4272,6 +4284,10 @@ private:
     auto notify_native_wait = false;
     try {
       auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
+      if (operation && !operation->owner) {
+        operation->canceled_before_submit = true;
+        return;
+      }
       submitted = io_uring_waits_.submit_cancel_operation(this, operation);
       notify_native_wait = should_notify_native_wait_from_current_thread();
     } catch (...) {

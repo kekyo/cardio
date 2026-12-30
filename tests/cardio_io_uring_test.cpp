@@ -846,6 +846,27 @@ static void sends_survive_dropped_handles_and_dispatcher_shutdown() {
   }
 }
 
+static void shutdown_still_drains_if_cancel_submission_fails() {
+  cardio::dispatcher_group group;
+  test_dispatcher_host host(group);
+  cardio::io_uring io;
+  tcp_pair sockets;
+  auto data = std::make_shared<std::string>(1024, 'a');
+  auto weak = std::weak_ptr(data);
+  auto op = cardio::io_urings::send_zc(io, sockets.writer, data);
+  data.reset();
+  fail_next_submit = true;
+  group.shutdown();
+  try {
+    host.park();
+  } catch (const std::system_error&) {
+    CHECK(false);
+  }
+  fail_next_submit = false;
+  CHECK(op.released().is_ready());
+  CHECK(weak.expired());
+}
+
 static void send_release_handles_one_and_two_completions() {
 #ifdef IORING_CQE_F_NOTIF
   for (const auto result : {7, -EPIPE, -ECANCELED}) {
@@ -1174,6 +1195,7 @@ int main() {
   sync_failure_does_not_repeat_the_write();
   send_and_wait_retains_storage_through_release();
   sends_survive_dropped_handles_and_dispatcher_shutdown();
+  shutdown_still_drains_if_cancel_submission_fails();
   send_release_handles_one_and_two_completions();
   split_send_reports_errors_and_always_releases();
   split_send_allows_safe_reuse_before_reading();
