@@ -621,6 +621,30 @@ static void completing_a_batch_disarms_its_deadline() {
   CHECK(!limit.get_cancellation().is_cancellation_requested());
 }
 
+static void unparked_dispatcher_detaches_batch_cancellation() {
+  auto entries = std::array<io_uring_sqe, 1>{};
+  io_uring_prep_nop(&entries[0]);
+  {
+    test_dispatcher_host host;
+    cardio::io_uring io;
+    auto limit = cardio::cancellations::timeout(60000);
+    (void)io.submit_batch(entries, limit.get_cancellation());
+  }
+
+  // Both the queue and the source may outlive the original dispatcher.
+  cardio::io_uring io;
+  cardio::cancellation_source source;
+  {
+    test_dispatcher_host host;
+    (void)io.submit_batch(entries, source.get_cancellation());
+  }
+  CHECK(source.cancel());
+  test_dispatcher_host next;
+  auto result = io.submit_batch(entries);
+  next.park();
+  CHECK_EQ(result.try_result()->front().result, 0);
+}
+
 static void batch_cancellation_drains_pending_io() {
   test_dispatcher_host host;
   cardio::io_uring io;
@@ -1189,6 +1213,7 @@ int main() {
   batches_reject_incomplete_preparation_and_excess_entries();
   a_short_submit_never_replays_the_suffix();
   completing_a_batch_disarms_its_deadline();
+  unparked_dispatcher_detaches_batch_cancellation();
   batch_cancellation_drains_pending_io();
   linked_operations_stop_on_failure_and_short_io();
   write_all_syncs_only_after_the_last_byte();

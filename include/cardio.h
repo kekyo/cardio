@@ -2757,6 +2757,14 @@ namespace internal {
     inline void clear(dispatcher* owner) noexcept {
       for (auto& ring : rings_) {
         if (ring && ring->owner == owner) {
+          // A surviving queue must not schedule cancellation callbacks
+          // on the dispatcher that is being destroyed.
+          for (auto& operation : ring->operations) {
+            operation->owner = nullptr;
+#if CARDIO_HAS_EXCEPTIONS
+            operation->cancellation_registration_.reset();
+#endif
+          }
           ring->owner = nullptr;
         }
       }
@@ -4180,9 +4188,6 @@ private:
   inline void clear_fd_waits() noexcept {
     auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
     fd_waits_.clear(this);
-#if CARDIO_WITH_LINUX_IO_URING
-    io_uring_waits_.clear(this);
-#endif
   }
 #endif
 
@@ -4406,6 +4411,9 @@ inline dispatcher::~dispatcher() {
     auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
     io_uring_waits_.drain_sends(this, retired);
   }
+  // No park worker remains. Disarming a deadline takes both the lifetime
+  // and dispatcher locks, so detach outstanding operations outside both.
+  io_uring_waits_.clear(this);
 #endif
   // Invalidate target while excluding timeout registration and cleanup paths.
   auto lifetime_lock = std::lock_guard<::cardio::internal::mutex>(lifetime_->mutex);
