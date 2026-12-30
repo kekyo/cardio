@@ -534,6 +534,20 @@ struct io_uring_completion {
    */
   unsigned flags;
 };
+
+#if CARDIO_WITH_SUPPLEMENTAL
+namespace io_urings {
+  /** Kernel copy report for a completed SEND_ZC request. */
+  enum class send_zc_usage {
+    /** Reporting was disabled or no usage notification arrived. */
+    unknown,
+    /** The kernel reported that it avoided copying the data. */
+    zero_copy,
+    /** The kernel copied at least some of the data. */
+    copied,
+  };
+}  // namespace io_urings
+#endif
 #endif
 
 template <typename T> class promise;
@@ -2399,6 +2413,7 @@ namespace internal {
   struct io_uring_send_state {
     std::shared_ptr<const void> buffer;
     std::optional<io_uring_completion> sent;
+    std::function<scheduled_continuation(io_uring_completion)> release;
     bool cancel_requested = false;
 
     // Even a failed send can advertise a following memory notification.
@@ -2534,8 +2549,19 @@ namespace internal {
 
       auto completion = io_uring_completion{cqe.res, cqe.flags};
       if (auto& send = (*position)->send) {
-        if (!send->finished(completion)) return;
-        completion = *send->sent;
+        const bool first = !send->sent;
+        const bool done = send->finished(completion);
+        if (send->release && first && send->sent) {
+          if (auto scheduled = (*position)->complete(*send->sent)) {
+            continuations.push_back(scheduled);
+          }
+        }
+        if (!done) return;
+        if (send->release) {
+          (*position)->complete = std::move(send->release);
+        } else {
+          completion = *send->sent;
+        }
       }
 
       auto operation = std::move(*position);
@@ -10208,7 +10234,7 @@ private:
       Prepare prepare,
       Complete complete,
       const cancellation* cancellation_signal,
-      std::shared_ptr<internal::io_uring_send_state> send = {}) {
+      const std::shared_ptr<internal::io_uring_send_state>& send = {}) {
     auto& current = internal::require_current_dispatcher();
     auto operation = std::shared_ptr<internal::io_uring_operation_state>{};
 
@@ -10216,6 +10242,7 @@ private:
     try {
       if (cancellation_signal != nullptr &&
           cancellation_signal->is_cancellation_requested()) {
+        if (send && send->release) (void)send->release({});
         if constexpr (std::is_void_v<T>) {
           return rejected(canceled_exception());
         } else {
@@ -10227,7 +10254,7 @@ private:
 #endif
       auto result = promise<T>();
       operation = std::make_shared<internal::io_uring_operation_state>();
-      operation->send = std::move(send);
+      operation->send = send;
       auto promise_state = result.state_;
       auto complete_handler =
           std::make_shared<std::decay_t<Complete>>(std::move(complete));
@@ -10330,12 +10357,36 @@ private:
       if (operation) {
         operation->cancellation_registration_.reset();
       }
+      if (send && send->release) (void)send->release({});
       return reject_io_uring_current_exception<T>();
     }
 #endif
   }
 
   using completions = std::vector<io_uring_completion>;
+
+#if CARDIO_WITH_SUPPLEMENTAL
+  static inline void monitor_release(
+      internal::io_uring_send_state& send,
+      promise<io_urings::send_zc_usage>& released, bool report_usage) {
+    send.release = [state = released.state_, report_usage](io_uring_completion cqe) {
+      using usage = io_urings::send_zc_usage;
+      auto value = usage::unknown;
+#ifdef IORING_SEND_ZC_REPORT_USAGE
+      if (report_usage && (cqe.flags & IORING_CQE_F_NOTIF)) {
+        value = (static_cast<unsigned>(cqe.result) & IORING_NOTIF_USAGE_ZC_COPIED)
+            ? usage::copied : usage::zero_copy;
+      }
+#else
+      (void)report_usage;
+      (void)cqe;
+#endif
+      state->value.emplace(value);
+      state->completed.store(true, std::memory_order_release);
+      return internal::finish_completed_promise(*state);
+    };
+  }
+#endif
 
   static inline void validate_single_shot(const ::io_uring_sqe& sqe) {
     // cardio owns the completion count and the boundaries of each chain.
@@ -13695,21 +13746,29 @@ namespace internal {
   struct io_uring_sender {
     static inline promise<std::size_t> start(
         io_uring& io, int fd, io_urings::send_buffer buffer,
-        cancellation signal, int flags) {
+        cancellation signal, int flags,
+        promise<io_urings::send_zc_usage>* released = nullptr,
+        bool report_usage = false) {
       auto state = std::make_shared<io_uring_send_state>();
+      if (released) io_uring::monitor_release(*state, *released, report_usage);
       state->buffer = std::move(buffer.owner);
       auto bytes = buffer.bytes;
+      unsigned options = 0;
+#ifdef IORING_SEND_ZC_REPORT_USAGE
+      if (report_usage) options |= IORING_SEND_ZC_REPORT_USAGE;
+#endif
       return io.submit_impl<std::size_t>(
-          [fd, bytes, flags, owned = static_cast<bool>(state->buffer)](
+          [fd, bytes, flags, options, owned = static_cast<bool>(state->buffer)](
               ::io_uring_sqe* sqe) {
             if (fd < 0 || !owned || !is_valid_io_uring_buffer_size(bytes.size())) {
               fail_invalid_argument("cardio: invalid send_zc descriptor or storage");
             }
 #ifdef IORING_CQE_F_NOTIF
-            ::io_uring_prep_send_zc(sqe, fd, bytes.data(), bytes.size(), flags, 0);
+            ::io_uring_prep_send_zc(sqe, fd, bytes.data(), bytes.size(), flags, options);
 #else
             (void)sqe;
             (void)flags;
+            (void)options;
             fail_system_error(EOPNOTSUPP, "cardio: SEND_ZC unavailable in liburing");
 #endif
           },
@@ -13724,6 +13783,65 @@ namespace internal {
 }  // namespace internal
 
 namespace io_urings {
+
+  /**
+   * A single send with separate transfer and memory release results.
+   * Dropping this handle does not end the kernel's ownership of the bytes.
+   */
+  class send_zc_operation {
+  private:
+    promise<send_zc_usage> released_;
+    promise<std::size_t> sent_;
+
+  public:
+    /**
+     * Starts a zero-copy send.
+     * @param io Submission queue.
+     * @param fd Connected socket descriptor.
+     * @param buffer Storage to keep alive until released().
+     * @param signal Best-effort native cancellation signal.
+     * @param flags Socket send flags.
+     * @param report_usage Request a kernel copy report when available.
+     */
+    inline send_zc_operation(io_uring& io, int fd, send_buffer buffer,
+                             cancellation signal, int flags, bool report_usage)
+        : sent_(::cardio::internal::io_uring_sender::start(
+              io, fd, std::move(buffer), std::move(signal), flags,
+              &released_, report_usage)) {}
+
+    /**
+     * Gets the transfer result.
+     * @return Promise of the actual byte count or the send error.
+     *   A short send leaves the remainder to the caller.
+     */
+    inline promise<std::size_t>& sent() & noexcept { return sent_; }
+
+    /**
+     * Gets the memory release notification, including on send failure.
+     * @return Promise that resolves with the copy report once the buffer
+     *   can be reused. This does not imply receipt by the peer.
+     */
+    inline promise<send_zc_usage>& released() & noexcept { return released_; }
+  };
+
+  /**
+   * Starts a single SEND_ZC operation with independent result promises.
+   *
+   * @param io Queue used for the send.
+   * @param fd Connected socket descriptor.
+   * @param buffer Shared storage. Keep its contents unchanged until released().
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @param flags Socket send flags.
+   * @param report_usage Request IORING_SEND_ZC_REPORT_USAGE when available.
+   * @return An operation exposing sent() and released(). Keep the operation
+   *   alive while awaiting either promise.
+   */
+  inline send_zc_operation send_zc(
+      io_uring& io, int fd, send_buffer buffer, cancellation signal = {},
+      int flags = MSG_NOSIGNAL, bool report_usage = false) {
+    return send_zc_operation(io, fd, std::move(buffer), std::move(signal),
+                             flags, report_usage);
+  }
 
   /**
    * Sends once and waits until the kernel releases the source storage.

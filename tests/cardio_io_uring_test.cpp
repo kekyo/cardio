@@ -846,6 +846,177 @@ static void sends_survive_dropped_handles_and_dispatcher_shutdown() {
   }
 }
 
+static void send_release_handles_one_and_two_completions() {
+#ifdef IORING_CQE_F_NOTIF
+  for (const auto result : {7, -EPIPE, -ECANCELED}) {
+    auto single = cardio::internal::io_uring_send_state{};
+    CHECK(single.finished({result, 0}));
+    CHECK_EQ(single.sent->result, result);
+
+    auto split = cardio::internal::io_uring_send_state{};
+    CHECK(!split.finished({result, IORING_CQE_F_MORE}));
+    CHECK_EQ(split.sent->result, result);
+    CHECK(!split.finished({99, IORING_CQE_F_MORE}));
+    CHECK(split.finished({42, IORING_CQE_F_NOTIF}));
+    CHECK_EQ(split.sent->result, result);
+  }
+#endif
+}
+
+static void split_send_reports_errors_and_always_releases() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  tcp_pair sockets;
+  auto data = std::make_shared<std::string>("sent");
+  auto weak = std::weak_ptr(data);
+  cardio::cancellation_source source;
+  CHECK(source.cancel());
+  auto canceled = cardio::io_urings::send_zc(
+      io, sockets.writer, data, source.get_cancellation());
+  check_canceled(canceled.sent());
+  CHECK(canceled.released().is_ready());
+  fail_next_submit = true;
+  auto failed = cardio::io_urings::send_zc(io, sockets.writer, data);
+  fail_next_submit = false;
+  CHECK(failed.released().is_ready());
+  try {
+    (void)failed.sent().try_result();
+    CHECK(false);
+  } catch (const std::system_error& error) {
+    CHECK(error.code().value() == EIO || error.code().value() == EOPNOTSUPP);
+  }
+
+  auto bad = cardio::io_urings::send_zc(io, -1, data);
+  check_invalid_argument(bad.sent());
+  CHECK(bad.released().is_ready());
+  data.reset();
+  CHECK(weak.expired());
+}
+
+static cardio::promise<void> send_and_recycle(
+    cardio::io_uring& io, int fd, std::shared_ptr<std::string> bytes) {
+  using namespace cardio::io_urings;
+  auto remaining = std::as_bytes(std::span(*bytes));
+  while (!remaining.empty()) {
+    auto op = send_zc(io, fd, {bytes, remaining}, {}, MSG_NOSIGNAL, true);
+    std::size_t count = 0;
+    try {
+      count = co_await op.sent();
+    } catch (const std::system_error& error) {
+      if (error.code().value() != EINVAL && error.code().value() != EOPNOTSUPP) throw;
+    }
+    const auto usage = co_await op.released();
+    if (!count) {
+      CHECK_EQ(usage, send_zc_usage::unknown);
+      auto result = co_await submit(io, [&](io_uring_sqe* sqe) {
+        io_uring_prep_send(sqe, fd, remaining.data(), remaining.size(), MSG_NOSIGNAL);
+      });
+      CHECK(result.result > 0);
+      count = static_cast<std::size_t>(result.result);
+    }
+    CHECK(count <= remaining.size());
+    remaining = remaining.subspan(count);
+  }
+  std::fill(bytes->begin(), bytes->end(), '!');
+}
+
+static void split_send_allows_safe_reuse_before_reading() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  tcp_pair sockets;
+  auto data = std::make_shared<std::string>(8192, 'A');
+  auto done = send_and_recycle(io, sockets.writer, data);
+  host.park();
+  CHECK(done.try_result());
+  CHECK_EQ(data->front(), '!');
+  auto expected = std::string(data->size(), 'A');
+  auto actual = std::string(data->size(), '?');
+  CHECK_EQ(::recv(sockets.reader, actual.data(), actual.size(), MSG_WAITALL),
+           static_cast<ssize_t>(actual.size()));
+  CHECK_EQ(actual, expected);
+}
+
+static cardio::promise<void> read_exact(
+    cardio::io_uring& io, int fd, std::span<std::byte> bytes) {
+  while (!bytes.empty()) {
+    auto count = co_await cardio::io_urings::read(io, fd, bytes);
+    CHECK(count > 0);
+    bytes = bytes.subspan(count);
+  }
+}
+
+static cardio::promise<void> resume_short_send(
+    cardio::io_uring& io, const tcp_pair& sockets) {
+  auto data = std::make_shared<std::vector<std::byte>>(512 * 1024);
+  for (std::size_t i = 0; i < data->size(); ++i) (*data)[i] = std::byte(i % 251);
+  auto op = cardio::io_urings::send_zc(io, sockets.writer, data, {},
+                                       MSG_NOSIGNAL | MSG_DONTWAIT);
+  std::size_t sent = 0;
+  try {
+    sent = co_await op.sent();
+  } catch (const std::system_error& error) {
+    if (error.code().value() != EINVAL && error.code().value() != EOPNOTSUPP) throw;
+    std::puts("SEND_ZC short send: SKIP (unsupported)");
+  }
+  CHECK(sent < data->size());
+  auto received = std::vector<std::byte>(data->size());
+  // Withhold all reads until the initial send has completed.
+  auto reader = read_exact(io, sockets.reader, received);
+  auto tail = std::span(*data).subspan(sent);
+  while (!tail.empty()) {
+    auto cqe = co_await cardio::io_urings::submit(io, [&](io_uring_sqe* sqe) {
+      io_uring_prep_send(sqe, sockets.writer, tail.data(), tail.size(), MSG_NOSIGNAL);
+    });
+    CHECK(cqe.result > 0);
+    tail = tail.subspan(cqe.result);
+  }
+  co_await op.released();
+  co_await reader;
+  CHECK_EQ(received, *data);
+}
+
+static void short_send_can_resume_with_ordinary_send() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  tcp_pair sockets;
+  const int capacity = 4096;
+  CHECK_EQ(::setsockopt(sockets.writer, SOL_SOCKET, SO_SNDBUF,
+                        &capacity, sizeof(capacity)), 0);
+  auto task = resume_short_send(io, sockets);
+  host.park();
+  CHECK(task.try_result());
+}
+
+static void racing_cancel_and_disconnect_always_release() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  for (int i = 0; i < 32; ++i) {
+    tcp_pair sockets;
+    auto storage = std::make_shared<std::string>(32768, 'x');
+    auto weak = std::weak_ptr(storage);
+    cardio::cancellation_source source;
+    auto op = cardio::io_urings::send_zc(
+        io, sockets.writer, storage, source.get_cancellation());
+    storage.reset();
+    if (i % 2 == 0) CHECK(source.cancel());
+    close_fd(sockets.reader);
+    host.park();
+    if (i % 2 != 0) CHECK(source.cancel());
+    CHECK(op.sent().is_ready());
+    CHECK(op.released().try_result());
+    CHECK(weak.expired());
+    try {
+      CHECK(*op.sent().try_result() <= 32768u);
+    } catch (const cardio::canceled_exception&) {
+      CHECK_EQ(i % 2, 0);
+    } catch (const std::system_error& error) {
+      const auto code = error.code().value();
+      CHECK(code == EPIPE || code == ECONNRESET || code == EINVAL ||
+            code == EOPNOTSUPP);
+    }
+  }
+}
+
 static void submit_io_uring_returns_completion_fields() {
   test_dispatcher_host dispatcher;
   cardio::io_uring io;
@@ -1003,6 +1174,11 @@ int main() {
   sync_failure_does_not_repeat_the_write();
   send_and_wait_retains_storage_through_release();
   sends_survive_dropped_handles_and_dispatcher_shutdown();
+  send_release_handles_one_and_two_completions();
+  split_send_reports_errors_and_always_releases();
+  split_send_allows_safe_reuse_before_reading();
+  short_send_can_resume_with_ordinary_send();
+  racing_cancel_and_disconnect_always_release();
   submit_io_uring_returns_completion_fields();
   submit_converts_completion_result();
   submit_io_uring_with_already_canceled_signal_fails();
