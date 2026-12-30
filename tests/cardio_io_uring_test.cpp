@@ -501,6 +501,129 @@ static void failed_preparation_or_submission_does_not_leak_a_write() {
   }
 }
 
+static void batches_preserve_order_and_independent_errors() {
+  test_dispatcher_host host;
+  cardio::io_uring io(4);
+  auto file = make_temp_file("abcdef");
+  char first[2]{}, last[3]{};
+  submissions = 0;
+  auto results = io.submit_batch(
+      [&](io_uring_sqe* sqe) { io_uring_prep_read(sqe, file.fd, first, 2, 4); },
+      [&](io_uring_sqe* sqe) { io_uring_prep_read(sqe, -1, first, 2, 0); },
+      [&](io_uring_sqe* sqe) { io_uring_prep_read(sqe, file.fd, last, 3, 0); });
+  CHECK_EQ(submissions, 1u);
+  host.park();
+  CHECK(results.is_ready());
+  const auto& entries = *results.try_result();
+  CHECK_EQ(entries.size(), 3u);
+  CHECK_EQ(entries[0].result, 2);
+  CHECK_EQ(entries[1].result, -EBADF);
+  CHECK_EQ(entries[2].result, 3);
+  CHECK_EQ(std::string(first, 2), "ef");
+  CHECK_EQ(std::string(last, 3), "abc");
+  auto empty = io.submit_batch();
+  CHECK(empty.try_result()->empty());
+}
+
+static cardio::promise<void> finish_independent_read(
+    cardio::io_uring& io, int writer,
+    std::vector<cardio::promise<cardio::io_uring_completion>>& tasks) {
+  CHECK_EQ((co_await tasks[1]).result, 0);
+  CHECK(!tasks[0].is_ready());
+  const char byte = 'x';
+  CHECK_EQ(co_await cardio::io_urings::write(
+      io, writer, std::as_bytes(std::span(&byte, 1))), 1u);
+  CHECK_EQ((co_await tasks[0]).result, 1);
+}
+
+static void batch_members_can_be_awaited_individually() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  int fds[2];
+  CHECK_EQ(::pipe(fds), 0);
+  char data{};
+  auto entries = std::array<io_uring_sqe, 2>{};
+  io_uring_prep_read(&entries[0], fds[0], &data, 1, 0);
+  io_uring_prep_nop(&entries[1]);
+  auto tasks = io.submit_batch_each(entries);
+  auto done = finish_independent_read(io, fds[1], tasks);
+  host.park();
+  CHECK(done.try_result());
+  CHECK_EQ(data, 'x');
+  close_fd(fds[0]);
+  close_fd(fds[1]);
+}
+
+static void batches_reject_incomplete_preparation_and_excess_entries() {
+  test_dispatcher_host host;
+  cardio::io_uring io(2);
+  auto file = make_temp_file("original");
+  auto write = [&](io_uring_sqe* sqe) {
+    io_uring_prep_write(sqe, file.fd, "lost", 4, 0);
+  };
+  submissions = 0;
+  auto large = io.submit_batch(write, write, write);
+  try {
+    (void)large.try_result();
+    CHECK(false);
+  } catch (const std::system_error& e) {
+    CHECK_EQ(e.code().value(), EBUSY);
+  }
+  auto failed = io.submit_batch(write, [](io_uring_sqe*) {
+    throw std::runtime_error("bad entry");
+  });
+  try {
+    (void)failed.try_result();
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+  }
+  CHECK_EQ(submissions, 0u);
+  auto next = io.submit_batch(io_uring_prep_nop);
+  host.park();
+  CHECK_EQ(next.try_result()->front().result, 0);
+  CHECK_EQ(read_file_contents(file.fd), "original");
+}
+
+static void a_short_submit_never_replays_the_suffix() {
+  test_dispatcher_host host;
+  cardio::io_uring io(4);
+  auto file = make_temp_file("intact");
+  // Without IORING_SETUP_SUBMIT_ALL, a malformed request stops consumption
+  // at that SQE. The earlier NOP still has a real completion to collect.
+  auto batch = io.submit_batch(io_uring_prep_nop,
+      [](io_uring_sqe* sqe) { sqe->opcode = 0xff; },
+      [&](io_uring_sqe* sqe) { io_uring_prep_write(sqe, file.fd, "error", 5, 0); });
+  auto next = io.submit_batch(io_uring_prep_nop);
+  host.park();
+  const auto& results = *batch.try_result();
+  CHECK_EQ(results[0].result, 0);
+  CHECK_EQ(results[1].result, -EINVAL);
+  CHECK_EQ(results[2].result, -ECANCELED);
+  CHECK_EQ(next.try_result()->front().result, 0);
+  CHECK_EQ(read_file_contents(file.fd), "intact");
+}
+
+static void batch_cancellation_drains_pending_io() {
+  test_dispatcher_host host;
+  cardio::io_uring io;
+  int fds[2];
+  CHECK_EQ(::pipe(fds), 0);
+  char data{};
+  auto entries = std::array<io_uring_sqe, 2>{};
+  io_uring_prep_read(&entries[0], fds[0], &data, 1, 0);
+  io_uring_prep_nop(&entries[1]);
+  cardio::cancellation_source source;
+  auto results = io.submit_batch(entries, source.get_cancellation());
+  CHECK(source.cancel());
+  host.park();
+  CHECK_EQ((*results.try_result())[0].result, -ECANCELED);
+  CHECK_EQ((*results.try_result())[1].result, 0);
+  auto skipped = io.submit_batch(entries, source.get_cancellation());
+  check_canceled(skipped);
+  close_fd(fds[0]);
+  close_fd(fds[1]);
+}
+
 static void submit_io_uring_returns_completion_fields() {
   test_dispatcher_host dispatcher;
   cardio::io_uring io;
@@ -647,6 +770,11 @@ int main() {
   open_and_close_helpers_manage_file_descriptors();
   path_mutation_helpers_update_filesystem();
   failed_preparation_or_submission_does_not_leak_a_write();
+  batches_preserve_order_and_independent_errors();
+  batch_members_can_be_awaited_individually();
+  batches_reject_incomplete_preparation_and_excess_entries();
+  a_short_submit_never_replays_the_suffix();
+  batch_cancellation_drains_pending_io();
   submit_io_uring_returns_completion_fields();
   submit_converts_completion_result();
   submit_io_uring_with_already_canceled_signal_fails();

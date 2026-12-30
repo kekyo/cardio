@@ -108,6 +108,16 @@ static void files(cardio::dispatcher_host& host, cardio::io_uring& io,
         for (auto& p : results) expect(p.try_result()->result, read ? bytes : 0);
         results.clear();
       });
+      measure(read ? "read-batch" : "nop-batch", depth, read ? bytes : 0, rounds, [&] {
+        auto all = io.submit_batch(entries);
+        host.park();
+        for (const auto& cqe : *all.try_result()) expect(cqe.result, read ? bytes : 0);
+      });
+      measure(read ? "read-each" : "nop-each", depth, read ? bytes : 0, rounds, [&] {
+        auto each = io.submit_batch_each(entries);
+        host.park();
+        for (auto& p : each) expect(p.try_result()->result, read ? bytes : 0);
+      });
     }
   }
   const int fd = fileno(inputs.front().get());

@@ -233,6 +233,7 @@
 #endif
 
 #if CARDIO_WITH_LINUX_IO_URING
+#include <array>
 #include <liburing.h>
 #include <sys/eventfd.h>
 #endif
@@ -10252,6 +10253,7 @@ private:
 
       auto sqe = ::io_uring_sqe{};
       prepare(&sqe);
+      validate_single_shot(sqe);
       auto request = internal::io_uring_submission{operation};
       current.submit_io_uring_operations(state_, {&sqe, 1}, {&request, 1});
       return result;
@@ -10261,6 +10263,119 @@ private:
         operation->cancellation_registration_.reset();
       }
       return reject_io_uring_current_exception<T>();
+    }
+#endif
+  }
+
+  using completions = std::vector<io_uring_completion>;
+
+  static inline void validate_single_shot(const ::io_uring_sqe& sqe) {
+    // cardio owns the completion count and the boundaries of each chain.
+    if ((sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) ||
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+        (sqe.flags & IOSQE_CQE_SKIP_SUCCESS) ||
+#endif
+#ifdef IORING_CQE_F_NOTIF
+        sqe.opcode == IORING_OP_SEND_ZC || sqe.opcode == IORING_OP_SENDMSG_ZC ||
+#endif
+#ifdef IORING_POLL_ADD_MULTI
+        (sqe.opcode == IORING_OP_POLL_ADD && (sqe.len & IORING_POLL_ADD_MULTI)) ||
+#endif
+#ifdef IORING_ACCEPT_MULTISHOT
+        (sqe.opcode == IORING_OP_ACCEPT && (sqe.ioprio & IORING_ACCEPT_MULTISHOT)) ||
+#endif
+#ifdef IORING_RECV_MULTISHOT
+        ((sqe.opcode == IORING_OP_RECV || sqe.opcode == IORING_OP_RECVMSG) &&
+            (sqe.ioprio & IORING_RECV_MULTISHOT)) ||
+#endif
+#ifdef IORING_TIMEOUT_MULTISHOT
+        (sqe.opcode == IORING_OP_TIMEOUT &&
+            (sqe.timeout_flags & IORING_TIMEOUT_MULTISHOT)) ||
+#endif
+        false) {
+      internal::fail_invalid_argument("cardio: expected a single-shot SQE");
+    }
+  }
+
+  // Native cancellation must not signal completion while a request still
+  // uses borrowed memory. Its own CQE is independent of the target's CQE.
+  static inline void register_native_cancel(
+      dispatcher& current,
+      const std::shared_ptr<internal::io_uring_operation_state>& operation,
+      const cancellation& signal) {
+#if CARDIO_HAS_EXCEPTIONS
+    if (!signal.try_register_callback(
+            [target = &current, weak = std::weak_ptr(operation)] {
+              if (auto pending = weak.lock()) {
+                target->cancel_io_uring_operation(pending);
+              }
+            }, operation->cancellation_registration_)) {
+      throw canceled_exception();
+    }
+#else
+    (void)current;
+    (void)operation;
+    (void)signal;
+#endif
+  }
+
+  template <typename MakeHandler>
+  inline void submit_group(
+      std::span<const ::io_uring_sqe> entries,
+      const cancellation& signal, MakeHandler make_handler) {
+    auto& current = internal::require_current_dispatcher();
+    auto requests = std::vector<internal::io_uring_submission>(entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      validate_single_shot(entries[i]);
+      auto& operation = requests[i].operation;
+      operation = std::make_shared<internal::io_uring_operation_state>();
+      operation->complete = make_handler(i);
+      register_native_cancel(current, operation, signal);
+    }
+    current.submit_io_uring_operations(state_, entries, requests);
+  }
+
+  inline promise<completions> submit_all(
+      std::span<const ::io_uring_sqe> entries, const cancellation& signal) {
+    if (entries.empty()) return resolved(completions{});
+#if CARDIO_HAS_EXCEPTIONS
+    try {
+      signal.throw_if_cancellation_requested();
+#endif
+      auto result = promise<completions>();
+      auto state = result.state_;
+      state->value.emplace(entries.size());
+      auto remaining = std::make_shared<std::size_t>(entries.size());
+      submit_group(entries, signal, [&](std::size_t index) {
+        return [state, remaining, index](io_uring_completion cqe) {
+          // The dispatcher serializes CQE collection, including the
+          // synthetic cancellations of an unsubmitted suffix.
+          (*state->value)[index] = cqe;
+          if (--*remaining != 0) return internal::scheduled_continuation{};
+          state->completed.store(true, std::memory_order_release);
+          return internal::finish_completed_promise(*state);
+        };
+      });
+      return result;
+#if CARDIO_HAS_EXCEPTIONS
+    } catch (...) {
+      return rejected<completions>();
+    }
+#endif
+  }
+
+  template <typename... Prepare>
+  inline promise<completions> prepare_group(Prepare&&... prepare) {
+#if CARDIO_HAS_EXCEPTIONS
+    try {
+#endif
+      auto entries = std::array<::io_uring_sqe, sizeof...(Prepare)>{};
+      auto index = std::size_t{0};
+      (std::invoke(prepare, &entries[index++]), ...);
+      return submit_all(entries, {});
+#if CARDIO_HAS_EXCEPTIONS
+    } catch (...) {
+      return rejected<completions>();
     }
 #endif
   }
@@ -10307,6 +10422,68 @@ public:
 
     state_ = std::move(other.state_);
     return *this;
+  }
+
+  /**
+   * Submits independent single-shot operations together.
+   *
+   * @param entries Prepared SQEs, copied synchronously. cardio sets user_data.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @return All results in input order, including negative errno values.
+   *   A suffix not accepted by a short submit is reported as -ECANCELED.
+   *
+   * @remarks Each SQE must produce exactly one CQE. Do not set link or
+   *   skip-success flags. Keep referenced memory valid through completion.
+   *   An empty batch resolves immediately. The entire batch must fit in the SQ.
+   */
+  inline promise<std::vector<io_uring_completion>> submit_batch(
+      std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
+    return submit_all(entries, signal);
+  }
+
+  /**
+   * Prepares and submits independent single-shot operations together.
+   *
+   * @tparam Prepare Callable types accepting an io_uring_sqe pointer.
+   * @param prepare Synchronous preparation callbacks, one per operation.
+   * @return All results in input order, as for the prepared SQE overload.
+   */
+  template <typename... Prepare>
+    requires (std::is_invocable_v<Prepare&, ::io_uring_sqe*> && ...)
+  inline promise<std::vector<io_uring_completion>> submit_batch(
+      Prepare&&... prepare) {
+    return prepare_group(std::forward<Prepare>(prepare)...);
+  }
+
+  /**
+   * Submits a batch with independently awaitable results.
+   *
+   * @param entries Single-shot SQEs subject to the submit_batch requirements.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @return One promise per input, in submission order. Each corresponding
+   *   buffer must stay valid until its own completion.
+   */
+  inline std::vector<promise<io_uring_completion>> submit_batch_each(
+      std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
+    auto results = std::vector<promise<io_uring_completion>>(entries.size());
+    if (entries.empty()) return results;
+#if CARDIO_HAS_EXCEPTIONS
+    try {
+      signal.throw_if_cancellation_requested();
+#endif
+      submit_group(entries, signal, [&](std::size_t index) {
+        return [state = results[index].state_](io_uring_completion cqe) {
+          state->value.emplace(cqe);
+          state->completed.store(true, std::memory_order_release);
+          return internal::finish_completed_promise(*state);
+        };
+      });
+#if CARDIO_HAS_EXCEPTIONS
+    } catch (...) {
+      for (auto& result : results) result = rejected<io_uring_completion>();
+    }
+#endif
+    return results;
   }
 
   /**
