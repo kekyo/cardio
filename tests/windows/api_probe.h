@@ -1,3 +1,8 @@
+// cardio - A header-only library for asynchronous processing in C++20.
+// Copyright (c) Kouji Matsui (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/cardio/
+
 // Test the real Windows cancellation APIs while controlling API availability.
 #pragma once
 #define WIN32_LEAN_AND_MEAN

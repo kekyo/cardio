@@ -233,6 +233,7 @@
 #endif
 
 #if CARDIO_WITH_LINUX_IO_URING
+#include <array>
 #include <liburing.h>
 #include <sys/eventfd.h>
 #endif
@@ -533,6 +534,20 @@ struct io_uring_completion {
    */
   unsigned flags;
 };
+
+#if CARDIO_WITH_SUPPLEMENTAL
+namespace io_urings {
+  /** Kernel copy report for a completed SEND_ZC request. */
+  enum class send_zc_usage {
+    /** Reporting was disabled or no usage notification arrived. */
+    unknown,
+    /** The kernel reported that it avoided copying the data. */
+    zero_copy,
+    /** The kernel copied at least some of the data. */
+    copied,
+  };
+}  // namespace io_urings
+#endif
 #endif
 
 template <typename T> class promise;
@@ -2393,16 +2408,48 @@ namespace internal {
     fd = -1;
   }
 
+  struct io_uring_sender;
+
+  struct io_uring_send_state {
+    std::shared_ptr<const void> buffer;
+    std::optional<io_uring_completion> sent;
+    std::function<scheduled_continuation(io_uring_completion)> release;
+    bool cancel_requested = false;
+
+    // Even a failed send can advertise a following memory notification.
+    inline bool finished(io_uring_completion cqe) noexcept {
+#ifdef IORING_CQE_F_NOTIF
+      if (sent) return (cqe.flags & IORING_CQE_F_NOTIF) != 0;
+      if (cqe.flags & IORING_CQE_F_NOTIF) return false;
+      sent = cqe;
+      return !(cqe.flags & IORING_CQE_F_MORE);
+#else
+      sent = cqe;
+      return true;
+#endif
+    }
+  };
+
   struct io_uring_operation_state {
     std::function<scheduled_continuation(io_uring_completion)> complete;
-    std::shared_ptr<io_uring_ring_state> ring;
+    std::shared_ptr<io_uring_send_state> send;
+    bool cancels_send = false;
+    std::weak_ptr<io_uring_ring_state> ring;
     dispatcher* owner = nullptr;
 #if CARDIO_HAS_EXCEPTIONS
     cancellation_registration cancellation_registration_;
+    bool canceled_before_submit = false;
 #endif
   };
 
+  struct io_uring_submission {
+    std::shared_ptr<io_uring_operation_state> operation;
+    ::io_uring_sqe* slot = nullptr;
+    bool link_next = false;
+  };
+
   struct io_uring_ring_state {
+    unsigned discarded = 0;
     ::io_uring ring{};
     int event_fd = -1;
     dispatcher* owner = nullptr;
@@ -2459,6 +2506,11 @@ namespace internal {
     io_uring_ring_state(const io_uring_ring_state&) = delete;
     io_uring_ring_state& operator=(const io_uring_ring_state&) = delete;
 
+    inline auto find_operation(const void* key) noexcept {
+      return std::find_if(operations.begin(), operations.end(),
+          [key](const auto& operation) { return operation.get() == key; });
+    }
+
     inline void drain_event_fd() noexcept {
       auto value = std::uint64_t{};
       while (true) {
@@ -2492,35 +2544,38 @@ namespace internal {
       return false;
     }
 
-    static inline std::shared_ptr<io_uring_operation_state> take_operation(
-        const std::shared_ptr<io_uring_ring_state>& ring,
-        io_uring_operation_state* operation) noexcept {
-      for (auto iterator = ring->operations.begin();
-           iterator != ring->operations.end(); ++iterator) {
-        if (iterator->get() == operation) {
-          auto result = *iterator;
-          ring->operations.erase(iterator);
-          result->ring.reset();
-          result->owner = nullptr;
-          if (ring->operations.empty()) {
-            ring->owner = nullptr;
+    static inline void consume(
+        io_uring_ring_state& ring, const ::io_uring_cqe& cqe,
+        std::vector<scheduled_continuation>& continuations,
+        std::vector<std::shared_ptr<io_uring_operation_state>>& retired) {
+      auto position = ring.find_operation(::io_uring_cqe_get_data(&cqe));
+      if (position == ring.operations.end()) return;
+
+      auto completion = io_uring_completion{cqe.res, cqe.flags};
+      if (auto& send = (*position)->send) {
+        const bool first = !send->sent;
+        const bool done = send->finished(completion);
+        if (send->release && first && send->sent) {
+          if (auto scheduled = (*position)->complete(*send->sent)) {
+            continuations.push_back(scheduled);
           }
-          return result;
+        }
+        if (!done) return;
+        if (send->release) {
+          (*position)->complete = std::move(send->release);
+        } else {
+          completion = *send->sent;
         }
       }
 
-      return {};
-    }
-
-    static inline bool contains_operation(
-        const std::shared_ptr<io_uring_ring_state>& ring,
-        const io_uring_operation_state* operation) noexcept {
-      for (const auto& current : ring->operations) {
-        if (current.get() == operation) {
-          return true;
-        }
+      auto operation = std::move(*position);
+      ring.operations.erase(position);
+      operation->ring.reset();
+      operation->owner = nullptr;
+      if (auto scheduled = operation->complete(completion)) {
+        continuations.push_back(scheduled);
       }
-      return false;
+      retired.push_back(std::move(operation));
     }
 
     inline void remove_empty_rings() noexcept {
@@ -2550,102 +2605,166 @@ namespace internal {
       return rings_.empty();
     }
 
-    template <typename Prepare>
-    inline void submit_operation(
+    // The ring has a single submitter under the dispatcher lock and never
+    // uses SQPOLL. A short submit leaves its unconsumed suffix in the SQ.
+    // Replace that suffix before any later submit can issue it, then flush
+    // the inert entries separately so counts always refer to this group.
+    static inline int flush_discarded(io_uring_ring_state& ring) {
+      if (ring.discarded == 0) return 0;
+      const auto count = ::io_uring_submit(&ring.ring);
+      if (count < 0) return count;
+      ring.discarded -= static_cast<unsigned>(count);
+      return ring.discarded == 0 ? 0 : -EBUSY;
+    }
+
+    inline int submit_operations(
         dispatcher* owner,
-        std::shared_ptr<io_uring_ring_state> ring,
-        std::shared_ptr<io_uring_operation_state> operation,
-        Prepare prepare) {
+        const std::shared_ptr<io_uring_ring_state>& ring,
+        std::span<const ::io_uring_sqe> entries,
+        std::span<io_uring_submission> requests) {
       if (ring->owner != nullptr && ring->owner != owner) {
         fail_logic_error(
             "cardio: io_uring is already attached to another dispatcher");
       }
-
-      auto* sqe = ::io_uring_get_sqe(&ring->ring);
-      if (sqe == nullptr) {
-        fail_if_liburing_failed(
-            ::io_uring_submit(&ring->ring), "cardio: io_uring_submit failed");
-        sqe = ::io_uring_get_sqe(&ring->ring);
+#if CARDIO_HAS_EXCEPTIONS
+      // A different park() worker can run the cancellation callback
+      // between registering it and acquiring the dispatcher lock here.
+      for (const auto& request : requests) {
+        if (request.operation->canceled_before_submit) throw canceled_exception();
       }
-      if (sqe == nullptr) {
-        fail_system_error(EBUSY, "cardio: io_uring SQ is full");
+#endif
+      const auto flushed = flush_discarded(*ring);
+      if (flushed < 0) return flushed;
+      if (::io_uring_sq_space_left(&ring->ring) < entries.size()) {
+        return -EBUSY;
       }
 
-      prepare(sqe);
-      ::io_uring_sqe_set_data(sqe, operation.get());
-
-      ring->owner = owner;
-      operation->owner = owner;
-      operation->ring = ring;
-      ring->operations.push_back(operation);
+      // Finish all potentially throwing bookkeeping before reserving SQEs.
+      const auto previous = ring->operations.size();
       if (!contains_ring(rings_, ring)) {
         rings_.push_back(ring);
       }
-
-      const auto result = ::io_uring_submit(&ring->ring);
-      if (result < 0) {
-        (void)take_operation(ring, operation.get());
+#if CARDIO_HAS_EXCEPTIONS
+      try {
+#endif
+        ring->operations.resize(previous + requests.size());
+#if CARDIO_HAS_EXCEPTIONS
+      } catch (...) {
         remove_empty_rings();
-        fail_liburing_error(result, "cardio: io_uring_submit failed");
+        throw;
       }
+#endif
+      ring->owner = owner;
+      for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto& request = requests[i];
+        auto& operation = request.operation;
+        operation->owner = owner;
+        operation->ring = ring;
+        ring->operations[previous + i] = operation;
+        request.slot = ::io_uring_get_sqe(&ring->ring);
+        *request.slot = entries[i];
+        if (request.link_next) request.slot->flags |= IOSQE_IO_LINK;
+        ::io_uring_sqe_set_data(request.slot, operation.get());
+      }
+
+      const auto count = ::io_uring_submit(&ring->ring);
+      const auto accepted = count > 0 ? static_cast<unsigned>(count) : 0u;
+      if (accepted == requests.size()) return count;
+
+      ring->discarded = static_cast<unsigned>(requests.size()) - accepted;
+      for (std::size_t i = accepted; i < requests.size(); ++i) {
+        auto& request = requests[i];
+        ::io_uring_prep_nop(request.slot);
+        ::io_uring_sqe_set_data(request.slot, nullptr);
+        request.operation->ring.reset();
+        request.operation->owner = nullptr;
+        if (accepted) {
+          // Results are not observable by callers until submit returns.
+          (void)request.operation->complete({-ECANCELED, 0});
+        }
+      }
+      ring->operations.resize(previous + accepted);
+      if (!accepted) {
+        remove_empty_rings();
+        return count < 0 ? count : -EIO;
+      }
+      return count;
     }
 
-#if CARDIO_HAS_EXCEPTIONS
     inline bool submit_cancel_operation(
         dispatcher* owner,
         const std::shared_ptr<io_uring_operation_state>& operation) {
-      if (!operation || operation->owner != owner || !operation->ring) {
-        return false;
-      }
+      if (!operation || operation->owner != owner) return false;
+      auto ring = operation->ring.lock();
+      if (!ring || ring->owner != owner) return false;
+      if (operation->send &&
+          (operation->send->sent || operation->send->cancel_requested)) return false;
 
-      auto ring = operation->ring;
-      if (ring->owner != owner || !contains_operation(ring, operation.get())) {
-        return false;
-      }
-
-      auto cancel_operation =
-          std::make_shared<internal::io_uring_operation_state>();
-      cancel_operation->complete =
-          [](io_uring_completion) noexcept -> scheduled_continuation {
-        return {};
+      auto cancel = io_uring_submission{};
+      cancel.operation = std::make_shared<io_uring_operation_state>();
+      cancel.operation->cancels_send = operation->send != nullptr;
+      // Keep the target's user_data unique until the cancel CQE arrives.
+      cancel.operation->complete = [operation](io_uring_completion) noexcept {
+        return scheduled_continuation{};
       };
-
-      auto* sqe = ::io_uring_get_sqe(&ring->ring);
-      if (sqe == nullptr) {
-        const auto submit_result = ::io_uring_submit(&ring->ring);
-        if (submit_result < 0) {
-          return false;
-        }
-        sqe = ::io_uring_get_sqe(&ring->ring);
-      }
-      if (sqe == nullptr) {
-        return false;
-      }
-
-      ::io_uring_prep_cancel(sqe, operation.get(), 0);
-      ::io_uring_sqe_set_data(sqe, cancel_operation.get());
-
-      cancel_operation->owner = owner;
-      cancel_operation->ring = ring;
-      ring->operations.push_back(cancel_operation);
-      if (!contains_ring(rings_, ring)) {
-        rings_.push_back(ring);
-      }
-
-      const auto result = ::io_uring_submit(&ring->ring);
-      if (result < 0) {
-        (void)take_operation(ring, cancel_operation.get());
-        remove_empty_rings();
-        return false;
-      }
-
+      auto sqe = ::io_uring_sqe{};
+      ::io_uring_prep_cancel(&sqe, operation.get(), 0);
+      // Cancellation is advisory. The original request still owns its
+      // buffer and will produce its own completion if submission fails.
+      if (submit_operations(owner, ring, {&sqe, 1}, {&cancel, 1}) < 0) return false;
+      if (operation->send) operation->send->cancel_requested = true;
       return true;
     }
-#endif
+
+    inline bool prepare_send_shutdown(dispatcher* owner) {
+      bool pending = false;
+      for (const auto& ring : rings_) {
+        // Cancellation adds new entries to the same deque.
+        const auto count = ring->operations.size();
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto& op = ring->operations[i];
+          if (op->cancels_send) pending = true;
+          if (!op->send) continue;
+          pending = true;
+          if (!op->send->sent && !op->send->cancel_requested) {
+            (void)submit_cancel_operation(owner, op);
+          }
+        }
+      }
+      return pending;
+    }
+
+    // An unparked host can be destroyed while the queue itself outlives
+    // it. No worker remains to collect memory notifications in that case.
+    inline void drain_sends(
+        dispatcher* owner,
+        std::vector<std::shared_ptr<io_uring_operation_state>>& retired) {
+      if (!prepare_send_shutdown(owner)) return;
+      auto ignored = std::vector<scheduled_continuation>{};
+      for (auto& ring : rings_) {
+        while (std::any_of(ring->operations.begin(), ring->operations.end(),
+                           [](const auto& op) { return op->send || op->cancels_send; })) {
+          auto* cqe = static_cast<::io_uring_cqe*>(nullptr);
+          const auto result = ::io_uring_wait_cqe(&ring->ring, &cqe);
+          if (result == -EINTR) continue;
+          fail_if_liburing_failed(result, "cardio: waiting for buffer release failed");
+          consume(*ring, *cqe, ignored, retired);
+          ::io_uring_cqe_seen(&ring->ring, cqe);
+        }
+      }
+    }
 
     inline void clear(dispatcher* owner) noexcept {
       for (auto& ring : rings_) {
         if (ring && ring->owner == owner) {
+          // A surviving queue must not schedule cancellation callbacks
+          // on the dispatcher that is being destroyed.
+          for (auto& operation : ring->operations) {
+            operation->owner = nullptr;
+#if CARDIO_HAS_EXCEPTIONS
+            operation->cancellation_registration_.reset();
+#endif
+          }
           ring->owner = nullptr;
         }
       }
@@ -2677,7 +2796,8 @@ namespace internal {
 
     inline std::vector<scheduled_continuation> collect_ready(
         dispatcher* owner,
-        const snapshot& snapshot) {
+        const snapshot& snapshot,
+        std::vector<std::shared_ptr<io_uring_operation_state>>& retired) {
       auto continuations = std::vector<scheduled_continuation>{};
 
       for (auto index = std::size_t{0}; index < snapshot.poll_fds.size();
@@ -2705,19 +2825,7 @@ namespace internal {
             break;
           }
 
-          auto* operation = static_cast<io_uring_operation_state*>(
-              ::io_uring_cqe_get_data(cqe));
-          auto operation_owner = take_operation(ring, operation);
-          if (operation_owner && operation_owner->complete) {
-#if CARDIO_HAS_EXCEPTIONS
-            operation_owner->cancellation_registration_.reset();
-#endif
-            auto scheduled = operation_owner->complete(
-                io_uring_completion{cqe->res, cqe->flags});
-            if (scheduled) {
-              continuations.push_back(scheduled);
-            }
-          }
+          consume(*ring, *cqe, continuations, retired);
           ::io_uring_cqe_seen(&ring->ring, cqe);
         }
       }
@@ -3597,6 +3705,9 @@ private:
 
   inline bool collect_ready_wait_snapshot(wait_snapshot& wait_snapshot) {
 #if CARDIO_WITH_LINUX_IO_URING
+    // Releasing a deadline registration can unregister a timer and take
+    // mutex_ again. Retire operations only after leaving the critical section.
+    auto retired = std::vector<std::shared_ptr<internal::io_uring_operation_state>>{};
     auto external_continuations =
         std::vector<internal::scheduled_continuation>{};
 #endif
@@ -3610,7 +3721,7 @@ private:
           fd_waits_.collect_ready(this, wait_snapshot.fd_snapshot);
 #if CARDIO_WITH_LINUX_IO_URING
       auto io_uring_continuations =
-          io_uring_waits_.collect_ready(this, wait_snapshot.io_uring_snapshot);
+          io_uring_waits_.collect_ready(this, wait_snapshot.io_uring_snapshot, retired);
 #endif
 #elif CARDIO_HAS_WIN32_HANDLE
       auto ready_continuations =
@@ -4077,9 +4188,6 @@ private:
   inline void clear_fd_waits() noexcept {
     auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
     fd_waits_.clear(this);
-#if CARDIO_WITH_LINUX_IO_URING
-    io_uring_waits_.clear(this);
-#endif
   }
 #endif
 
@@ -4155,16 +4263,16 @@ private:
 #endif
 
 #if CARDIO_WITH_LINUX_IO_URING
-  template <typename Prepare>
-  inline void submit_io_uring_operation(
-      std::shared_ptr<internal::io_uring_ring_state> ring,
-      std::shared_ptr<internal::io_uring_operation_state> operation,
-      Prepare prepare) {
+  inline void submit_io_uring_operations(
+      const std::shared_ptr<internal::io_uring_ring_state>& ring,
+      std::span<const ::io_uring_sqe> entries,
+      std::span<internal::io_uring_submission> requests) {
     auto notify_native_wait = false;
     {
       auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
-      io_uring_waits_.submit_operation(
-          this, std::move(ring), std::move(operation), prepare);
+      internal::fail_if_liburing_failed(
+          io_uring_waits_.submit_operations(this, ring, entries, requests),
+          "cardio: io_uring_submit failed");
       notify_native_wait = should_notify_native_wait_from_current_thread();
     }
     condition_.notify_one();
@@ -4181,6 +4289,10 @@ private:
     auto notify_native_wait = false;
     try {
       auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
+      if (operation && !operation->owner) {
+        operation->canceled_before_submit = true;
+        return;
+      }
       submitted = io_uring_waits_.submit_cancel_operation(this, operation);
       notify_native_wait = should_notify_native_wait_from_current_thread();
     } catch (...) {
@@ -4293,6 +4405,16 @@ public:
 };
 
 inline dispatcher::~dispatcher() {
+#if CARDIO_WITH_LINUX_IO_URING
+  auto retired = std::vector<std::shared_ptr<internal::io_uring_operation_state>>{};
+  {
+    auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
+    io_uring_waits_.drain_sends(this, retired);
+  }
+  // No park worker remains. Disarming a deadline takes both the lifetime
+  // and dispatcher locks, so detach outstanding operations outside both.
+  io_uring_waits_.clear(this);
+#endif
   // Invalidate target while excluding timeout registration and cleanup paths.
   auto lifetime_lock = std::lock_guard<::cardio::internal::mutex>(lifetime_->mutex);
   lifetime_->target = nullptr;
@@ -4460,6 +4582,11 @@ inline void dispatcher::park_native(shutdown_mode mode, park_policy policy) {
 
           if (group_->is_shutdown_requested()) {
             if (group_->work_drained()) {
+#if CARDIO_WITH_LINUX_IO_URING
+              if (!wait_polling_ && io_uring_waits_.prepare_send_shutdown(this)) {
+                break;
+              }
+#endif
               if (!shutdown_wait_probe_done && !wait_polling_) {
                 break;
               }
@@ -4514,7 +4641,11 @@ inline void dispatcher::park_native(shutdown_mode mode, park_policy policy) {
             mark_wait_polling(true);
             wait_timeout_milliseconds =
                 timeout_until(wait_snapshot.deadline);
-            if (group_->is_shutdown_requested()) {
+            if (group_->is_shutdown_requested()
+#if CARDIO_WITH_LINUX_IO_URING
+                && !io_uring_waits_.prepare_send_shutdown(this)
+#endif
+                ) {
               wait_timeout_milliseconds =
                   min_wait_timeout(wait_timeout_milliseconds, 0);
             }
@@ -10111,6 +10242,7 @@ public:
  */
 class io_uring {
 private:
+  friend struct internal::io_uring_sender;
   std::shared_ptr<internal::io_uring_ring_state> state_;
 
 #if CARDIO_HAS_EXCEPTIONS
@@ -10128,7 +10260,8 @@ private:
   inline promise<T> submit_impl(
       Prepare prepare,
       Complete complete,
-      const cancellation* cancellation_signal) {
+      const cancellation* cancellation_signal,
+      const std::shared_ptr<internal::io_uring_send_state>& send = {}) {
     auto& current = internal::require_current_dispatcher();
     auto operation = std::shared_ptr<internal::io_uring_operation_state>{};
 
@@ -10136,6 +10269,7 @@ private:
     try {
       if (cancellation_signal != nullptr &&
           cancellation_signal->is_cancellation_requested()) {
+        if (send && send->release) (void)send->release({});
         if constexpr (std::is_void_v<T>) {
           return rejected(canceled_exception());
         } else {
@@ -10147,6 +10281,7 @@ private:
 #endif
       auto result = promise<T>();
       operation = std::make_shared<internal::io_uring_operation_state>();
+      operation->send = send;
       auto promise_state = result.state_;
       auto complete_handler =
           std::make_shared<std::decay_t<Complete>>(std::move(complete));
@@ -10219,14 +10354,15 @@ private:
       };
 
 #if CARDIO_HAS_EXCEPTIONS
-      if (cancellation_signal != nullptr) {
+      if (operation->send && cancellation_signal) {
+        register_native_cancel(current, operation, *cancellation_signal);
+      } else if (cancellation_signal != nullptr) {
         (void)cancellation_signal->try_register_callback(
-            [target = &current, promise_state, operation] {
-              operation->cancellation_registration_.reset();
+            [target = &current, promise_state, weak = std::weak_ptr(operation)] {
               auto scheduled = internal::scheduled_continuation{};
               if (internal::try_complete_canceled(*promise_state, scheduled)) {
                 internal::enqueue_continuation(scheduled);
-                target->cancel_io_uring_operation(operation);
+                target->cancel_io_uring_operation(weak.lock());
               }
             },
             operation->cancellation_registration_);
@@ -10237,15 +10373,157 @@ private:
       }
 #endif
 
-      current.submit_io_uring_operation(
-          state_, std::move(operation), std::move(prepare));
+      auto sqe = ::io_uring_sqe{};
+      prepare(&sqe);
+      if (!operation->send) validate_single_shot(sqe);
+      auto request = internal::io_uring_submission{operation};
+      current.submit_io_uring_operations(state_, {&sqe, 1}, {&request, 1});
       return result;
 #if CARDIO_HAS_EXCEPTIONS
     } catch (...) {
       if (operation) {
         operation->cancellation_registration_.reset();
       }
+      if (send && send->release) (void)send->release({});
       return reject_io_uring_current_exception<T>();
+    }
+#endif
+  }
+
+  using completions = std::vector<io_uring_completion>;
+
+#if CARDIO_WITH_SUPPLEMENTAL
+  static inline void monitor_release(
+      internal::io_uring_send_state& send,
+      promise<io_urings::send_zc_usage>& released, bool report_usage) {
+    send.release = [state = released.state_, report_usage](io_uring_completion cqe) {
+      using usage = io_urings::send_zc_usage;
+      auto value = usage::unknown;
+#ifdef IORING_SEND_ZC_REPORT_USAGE
+      if (report_usage && (cqe.flags & IORING_CQE_F_NOTIF)) {
+        value = (static_cast<unsigned>(cqe.result) & IORING_NOTIF_USAGE_ZC_COPIED)
+            ? usage::copied : usage::zero_copy;
+      }
+#else
+      (void)report_usage;
+      (void)cqe;
+#endif
+      state->value.emplace(value);
+      state->completed.store(true, std::memory_order_release);
+      return internal::finish_completed_promise(*state);
+    };
+  }
+#endif
+
+  static inline void validate_single_shot(const ::io_uring_sqe& sqe) {
+    // cardio owns the completion count and the boundaries of each chain.
+    if ((sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) ||
+#ifdef IOSQE_CQE_SKIP_SUCCESS
+        (sqe.flags & IOSQE_CQE_SKIP_SUCCESS) ||
+#endif
+#ifdef IORING_CQE_F_NOTIF
+        sqe.opcode == IORING_OP_SEND_ZC || sqe.opcode == IORING_OP_SENDMSG_ZC ||
+#endif
+#ifdef IORING_POLL_ADD_MULTI
+        (sqe.opcode == IORING_OP_POLL_ADD && (sqe.len & IORING_POLL_ADD_MULTI)) ||
+#endif
+#ifdef IORING_ACCEPT_MULTISHOT
+        (sqe.opcode == IORING_OP_ACCEPT && (sqe.ioprio & IORING_ACCEPT_MULTISHOT)) ||
+#endif
+#ifdef IORING_RECV_MULTISHOT
+        ((sqe.opcode == IORING_OP_RECV || sqe.opcode == IORING_OP_RECVMSG) &&
+            (sqe.ioprio & IORING_RECV_MULTISHOT)) ||
+#endif
+#ifdef IORING_TIMEOUT_MULTISHOT
+        (sqe.opcode == IORING_OP_TIMEOUT &&
+            (sqe.timeout_flags & IORING_TIMEOUT_MULTISHOT)) ||
+#endif
+        false) {
+      internal::fail_invalid_argument("cardio: expected a single-shot SQE");
+    }
+  }
+
+  // Native cancellation must not signal completion while a request still
+  // uses borrowed memory. Its own CQE is independent of the target's CQE.
+  static inline void register_native_cancel(
+      dispatcher& current,
+      const std::shared_ptr<internal::io_uring_operation_state>& operation,
+      const cancellation& signal) {
+#if CARDIO_HAS_EXCEPTIONS
+    if (!signal.try_register_callback(
+            [target = &current, weak = std::weak_ptr(operation)] {
+              if (auto pending = weak.lock()) {
+                target->cancel_io_uring_operation(pending);
+              }
+            }, operation->cancellation_registration_)) {
+      throw canceled_exception();
+    }
+#else
+    (void)current;
+    (void)operation;
+    (void)signal;
+#endif
+  }
+
+  template <typename MakeHandler>
+  inline void submit_group(
+      std::span<const ::io_uring_sqe> entries,
+      const cancellation& signal, bool linked, MakeHandler make_handler) {
+    auto& current = internal::require_current_dispatcher();
+    auto requests = std::vector<internal::io_uring_submission>(entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      validate_single_shot(entries[i]);
+      requests[i].link_next = linked && i + 1 < entries.size();
+      auto& operation = requests[i].operation;
+      operation = std::make_shared<internal::io_uring_operation_state>();
+      operation->complete = make_handler(i);
+      register_native_cancel(current, operation, signal);
+    }
+    current.submit_io_uring_operations(state_, entries, requests);
+  }
+
+  inline promise<completions> submit_all(
+      std::span<const ::io_uring_sqe> entries, const cancellation& signal,
+      bool linked) {
+    if (entries.empty()) return resolved(completions{});
+#if CARDIO_HAS_EXCEPTIONS
+    try {
+      signal.throw_if_cancellation_requested();
+#endif
+      auto result = promise<completions>();
+      auto state = result.state_;
+      state->value.emplace(entries.size());
+      auto remaining = std::make_shared<std::size_t>(entries.size());
+      submit_group(entries, signal, linked, [&](std::size_t index) {
+        return [state, remaining, index](io_uring_completion cqe) {
+          // The dispatcher serializes CQE collection, including the
+          // synthetic cancellations of an unsubmitted suffix.
+          (*state->value)[index] = cqe;
+          if (--*remaining != 0) return internal::scheduled_continuation{};
+          state->completed.store(true, std::memory_order_release);
+          return internal::finish_completed_promise(*state);
+        };
+      });
+      return result;
+#if CARDIO_HAS_EXCEPTIONS
+    } catch (...) {
+      return rejected<completions>();
+    }
+#endif
+  }
+
+  template <typename... Prepare>
+  inline promise<completions> prepare_group(bool linked, Prepare&&... prepare) {
+#if CARDIO_HAS_EXCEPTIONS
+    try {
+#endif
+      auto entries = std::array<::io_uring_sqe, sizeof...(Prepare)>{};
+      auto index = std::size_t{0};
+      (std::invoke(prepare, &entries[index++]), ...);
+      return submit_all(entries, {}, linked);
+#if CARDIO_HAS_EXCEPTIONS
+    } catch (...) {
+      return rejected<completions>();
     }
 #endif
   }
@@ -10292,6 +10570,98 @@ public:
 
     state_ = std::move(other.state_);
     return *this;
+  }
+
+  /**
+   * Submits independent single-shot operations together.
+   *
+   * @param entries Prepared SQEs, copied synchronously. cardio sets user_data.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @return All results in input order, including negative errno values.
+   *   A suffix not accepted by a short submit is reported as -ECANCELED.
+   *
+   * @remarks Each SQE must produce exactly one CQE. Do not set link or
+   *   skip-success flags. Keep referenced memory valid through completion.
+   *   An empty batch resolves immediately. The entire batch must fit in the SQ.
+   */
+  inline promise<std::vector<io_uring_completion>> submit_batch(
+      std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
+    return submit_all(entries, signal, false);
+  }
+
+  /**
+   * Prepares and submits independent single-shot operations together.
+   *
+   * @tparam Prepare Callable types accepting an io_uring_sqe pointer.
+   * @param prepare Synchronous preparation callbacks, one per operation.
+   * @return All results in input order, as for the prepared SQE overload.
+   */
+  template <typename... Prepare>
+    requires (std::is_invocable_v<Prepare&, ::io_uring_sqe*> && ...)
+  inline promise<std::vector<io_uring_completion>> submit_batch(
+      Prepare&&... prepare) {
+    return prepare_group(false, std::forward<Prepare>(prepare)...);
+  }
+
+  /**
+   * Submits a batch with independently awaitable results.
+   *
+   * @param entries Single-shot SQEs subject to the submit_batch requirements.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @return One promise per input, in submission order. Each corresponding
+   *   buffer must stay valid until its own completion.
+   */
+  inline std::vector<promise<io_uring_completion>> submit_batch_each(
+      std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
+    auto results = std::vector<promise<io_uring_completion>>(entries.size());
+    if (entries.empty()) return results;
+#if CARDIO_HAS_EXCEPTIONS
+    try {
+      signal.throw_if_cancellation_requested();
+#endif
+      submit_group(entries, signal, false, [&](std::size_t index) {
+        return [state = results[index].state_](io_uring_completion cqe) {
+          state->value.emplace(cqe);
+          state->completed.store(true, std::memory_order_release);
+          return internal::finish_completed_promise(*state);
+        };
+      });
+#if CARDIO_HAS_EXCEPTIONS
+    } catch (...) {
+      for (auto& result : results) result = rejected<io_uring_completion>();
+    }
+#endif
+    return results;
+  }
+
+  /**
+   * Submits a single chain of operations using IOSQE_IO_LINK.
+   *
+   * @param entries Single-shot SQEs subject to the submit_batch requirements.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @return Results in submission order, including the original error or
+   *   short transfer and -ECANCELED for skipped operations.
+   *
+   * @remarks The chain must fit in one submission. Earlier side effects
+   *   are not rolled back on failure. Check every result, including lengths.
+   */
+  inline promise<std::vector<io_uring_completion>> submit_linked(
+      std::span<const ::io_uring_sqe> entries, cancellation signal = {}) {
+    return submit_all(entries, signal, true);
+  }
+
+  /**
+   * Prepares and submits a single chain using IOSQE_IO_LINK.
+   *
+   * @tparam Prepare Callable types accepting an io_uring_sqe pointer.
+   * @param prepare Synchronous preparation callbacks in execution order.
+   * @return All results in input order, as for the prepared SQE overload.
+   */
+  template <typename... Prepare>
+    requires (std::is_invocable_v<Prepare&, ::io_uring_sqe*> && ...)
+  inline promise<std::vector<io_uring_completion>> submit_linked(
+      Prepare&&... prepare) {
+    return prepare_group(true, std::forward<Prepare>(prepare)...);
   }
 
   /**
@@ -13366,6 +13736,157 @@ inline promise<GFileInfo*> query_info(
 
 #if CARDIO_WITH_LINUX_IO_URING
 namespace io_urings {
+  /**
+   * Read-only bytes together with the storage that keeps them alive.
+   * Do not modify or relocate the bytes until the send releases them.
+   */
+  struct send_buffer {
+    /** Shared ownership of the allocation containing bytes. */
+    std::shared_ptr<const void> owner;
+    /** Contiguous region to send. */
+    std::span<const std::byte> bytes;
+
+    /**
+     * Selects a region from an owned allocation without copying it.
+     * @param owner Storage that owns the entire selected region.
+     * @param bytes Region to send, which must remain stable until release.
+     */
+    inline send_buffer(std::shared_ptr<const void> owner,
+                       std::span<const std::byte> bytes) noexcept
+        : owner(std::move(owner)), bytes(bytes) {}
+
+    /**
+     * Selects all bytes of a shared contiguous container.
+     * @tparam Container Contiguous container such as a string or vector.
+     * @param storage Owner of the container.
+     */
+    template <typename Container>
+      requires requires(Container& value) { std::as_bytes(std::span(value)); }
+    inline send_buffer(const std::shared_ptr<Container>& storage)
+        : owner(storage),
+          bytes(storage ? std::as_bytes(std::span(*storage))
+                        : std::span<const std::byte>{}) {}
+  };
+}  // namespace io_urings
+
+namespace internal {
+  struct io_uring_sender {
+    static inline promise<std::size_t> start(
+        io_uring& io, int fd, io_urings::send_buffer buffer,
+        cancellation signal, int flags,
+        promise<io_urings::send_zc_usage>* released = nullptr,
+        bool report_usage = false) {
+      auto state = std::make_shared<io_uring_send_state>();
+      if (released) io_uring::monitor_release(*state, *released, report_usage);
+      state->buffer = std::move(buffer.owner);
+      auto bytes = buffer.bytes;
+      unsigned options = 0;
+#ifdef IORING_SEND_ZC_REPORT_USAGE
+      if (report_usage) options |= IORING_SEND_ZC_REPORT_USAGE;
+#endif
+      return io.submit_impl<std::size_t>(
+          [fd, bytes, flags, options, owned = static_cast<bool>(state->buffer)](
+              ::io_uring_sqe* sqe) {
+            if (fd < 0 || !owned || !is_valid_io_uring_buffer_size(bytes.size())) {
+              fail_invalid_argument("cardio: invalid send_zc descriptor or storage");
+            }
+#ifdef IORING_CQE_F_NOTIF
+            ::io_uring_prep_send_zc(sqe, fd, bytes.data(), bytes.size(), flags, options);
+#else
+            (void)sqe;
+            (void)flags;
+            (void)options;
+            fail_system_error(EOPNOTSUPP, "cardio: SEND_ZC unavailable in liburing");
+#endif
+          },
+          [](io_uring_completion completion) {
+#if CARDIO_HAS_EXCEPTIONS
+            if (completion.result == -ECANCELED) throw canceled_exception();
+#endif
+            return io_uring_size_result(completion);
+          }, &signal, state);
+    }
+  };
+}  // namespace internal
+
+namespace io_urings {
+
+  /**
+   * A single send with separate transfer and memory release results.
+   * Dropping this handle does not end the kernel's ownership of the bytes.
+   */
+  class send_zc_operation {
+  private:
+    promise<send_zc_usage> released_;
+    promise<std::size_t> sent_;
+
+  public:
+    /**
+     * Starts a zero-copy send.
+     * @param io Submission queue.
+     * @param fd Connected socket descriptor.
+     * @param buffer Storage to keep alive until released().
+     * @param signal Best-effort native cancellation signal.
+     * @param flags Socket send flags.
+     * @param report_usage Request a kernel copy report when available.
+     */
+    inline send_zc_operation(io_uring& io, int fd, send_buffer buffer,
+                             cancellation signal, int flags, bool report_usage)
+        : sent_(::cardio::internal::io_uring_sender::start(
+              io, fd, std::move(buffer), std::move(signal), flags,
+              &released_, report_usage)) {}
+
+    /**
+     * Gets the transfer result.
+     * @return Promise of the actual byte count or the send error.
+     *   A short send leaves the remainder to the caller.
+     */
+    inline promise<std::size_t>& sent() & noexcept { return sent_; }
+
+    /**
+     * Gets the memory release notification, including on send failure.
+     * @return Promise that resolves with the copy report once the buffer
+     *   can be reused. This does not imply receipt by the peer.
+     */
+    inline promise<send_zc_usage>& released() & noexcept { return released_; }
+  };
+
+  /**
+   * Starts a single SEND_ZC operation with independent result promises.
+   *
+   * @param io Queue used for the send.
+   * @param fd Connected socket descriptor.
+   * @param buffer Shared storage. Keep its contents unchanged until released().
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @param flags Socket send flags.
+   * @param report_usage Request IORING_SEND_ZC_REPORT_USAGE when available.
+   * @return An operation exposing sent() and released(). Keep the operation
+   *   alive while awaiting either promise.
+   */
+  inline send_zc_operation send_zc(
+      io_uring& io, int fd, send_buffer buffer, cancellation signal = {},
+      int flags = MSG_NOSIGNAL, bool report_usage = false) {
+    return send_zc_operation(io, fd, std::move(buffer), std::move(signal),
+                             flags, report_usage);
+  }
+
+  /**
+   * Sends once and waits until the kernel releases the source storage.
+   *
+   * @param io Queue used for the send.
+   * @param fd Connected socket descriptor.
+   * @param buffer Shared storage. Do not modify it before completion.
+   * @param signal Best-effort native cancellation in exception-enabled builds.
+   * @param flags Socket send flags.
+   * @return The number of bytes sent, which may be shorter than the buffer.
+   *   A send error is reported only after any required notification.
+   */
+  inline promise<std::size_t> send_zc_and_wait(
+      io_uring& io, int fd, send_buffer buffer, cancellation signal = {},
+      int flags = MSG_NOSIGNAL) {
+    return ::cardio::internal::io_uring_sender::start(
+        io, fd, std::move(buffer), std::move(signal), flags);
+  }
 
   /**
    * Submits a raw single-shot io_uring operation.
@@ -13538,6 +14059,60 @@ namespace io_urings {
             return ::cardio::internal::io_uring_size_result(completion);
           },
           cancellation_signal);
+    }
+
+    inline promise<void> write_all_and_sync_impl(
+        io_uring& io, int fd, std::span<const std::byte> buffer,
+        unsigned flags, cancellation signal) {
+      // After a short linked write (e.g. RLIMIT_FSIZE), the CQE can report
+      // bytes written while the descriptor still has its original offset.
+      // Snapshot it before issuing any I/O so a retry cannot overwrite data.
+      const auto start = buffer.empty() ? off_t{0} : ::lseek(fd, 0, SEEK_CUR);
+      const auto size = buffer.size();
+      auto entries = std::array<::io_uring_sqe, 2>{};
+      ::io_uring_prep_fsync(&entries[1], fd, flags);
+      do {
+        const auto count = static_cast<unsigned>(std::min<std::size_t>(
+            buffer.size(), std::numeric_limits<int>::max()));
+        ::io_uring_prep_write(&entries[0], fd, buffer.data(), count,
+                              current_file_offset);
+        // The last write and fsync share a submission. Empty input still
+        // synchronizes prior writes on the descriptor.
+        auto group = std::span<const ::io_uring_sqe>(entries);
+        if (buffer.empty()) group = group.last(1);
+        if (count < buffer.size()) group = group.first(1);
+        auto pending = io.submit_linked(group, signal);
+        const auto& results = co_await pending;
+        if (count != 0) {
+          const auto written = ::cardio::internal::io_uring_size_result(results.front());
+          if (written == 0 || written > count) {
+            ::cardio::internal::fail_system_error(EIO, "cardio: invalid write progress");
+          }
+          buffer = buffer.subspan(written);
+          if (written < count) {
+            const auto mode = ::fcntl(fd, F_GETFL);
+            if (mode < 0) {
+              ::cardio::internal::fail_system_error(errno, "cardio: F_GETFL failed");
+            }
+            if (!(mode & O_APPEND)) {
+              const auto advanced = size - buffer.size();
+              if (start < 0 || advanced > static_cast<std::uint64_t>(
+                      std::numeric_limits<off_t>::max() - start)) {
+                ::cardio::internal::fail_system_error(EIO, "cardio: unknown write position");
+              }
+              const auto next = start + static_cast<off_t>(advanced);
+              if (::lseek(fd, next, SEEK_SET) != next) {
+                ::cardio::internal::fail_system_error(EIO, "cardio: cannot resume write");
+              }
+            }
+          }
+          if (group.size() == 1) continue;
+          // A short write can break the soft link. Only the remaining
+          // suffix may be written again, even when fsync failed.
+          if (written < count && results.back().result == -ECANCELED) continue;
+        }
+        ::cardio::internal::io_uring_void_result(results.back());
+      } while (!buffer.empty());
     }
 
     inline promise<void> fsync_impl(
@@ -13823,6 +14398,43 @@ namespace io_urings {
         buffer,
         internal::current_file_offset,
         &cancellation);
+  }
+#endif
+
+  /**
+   * Writes the entire buffer at the current file offset and synchronizes fd.
+   *
+   * @param io Queue with space for a write and a sync in one submission.
+   * @param fd Writable file descriptor. Serialize use of its file offset.
+   * @param buffer Borrowed source bytes. Keep them and fd valid until completion.
+   * @param flags fsync flags, e.g. IORING_FSYNC_DATASYNC for a data-only sync.
+   * @param signal Best-effort cancellation in exception-enabled builds.
+   * @return Promise that succeeds only after all bytes and the sync complete.
+   *
+   * @remarks Empty input still runs fsync. Positive short writes advance
+   *   through the buffer. Errors and cancellation can leave data on disk.
+   */
+  inline promise<void> write_all_and_sync(
+      io_uring& io, int fd, std::span<const std::byte> buffer,
+      unsigned flags = 0, cancellation signal = {}) {
+    if (fd < 0) return internal::reject_negative_fd<void>(fd);
+    return internal::write_all_and_sync_impl(io, fd, buffer, flags, std::move(signal));
+  }
+
+#if CARDIO_HAS_EXCEPTIONS
+  /**
+   * Writes and synchronizes at the current offset with cancellation support.
+   *
+   * @param io Queue used for both operations.
+   * @param fd Writable descriptor with exclusive access to its file offset.
+   * @param buffer Source bytes, borrowed until completion.
+   * @param signal Best-effort cancellation signal.
+   * @return Promise with the same semantics as the flags overload.
+   */
+  inline promise<void> write_all_and_sync(
+      io_uring& io, int fd, std::span<const std::byte> buffer,
+      cancellation signal) {
+    return write_all_and_sync(io, fd, buffer, 0, std::move(signal));
   }
 #endif
 

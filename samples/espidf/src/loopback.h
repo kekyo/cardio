@@ -1,3 +1,8 @@
+// cardio - A header-only library for asynchronous processing in C++20.
+// Copyright (c) Kouji Matsui (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/cardio/
+
 #pragma once
 
 #include "cardio.h"

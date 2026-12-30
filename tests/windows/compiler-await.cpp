@@ -1,8 +1,12 @@
+// cardio - A header-only library for asynchronous processing in C++20.
+// Copyright (c) Kouji Matsui (@kekyo@mi.kekyo.net)
+// Under MIT.
+// https://github.com/kekyo/cardio/
+
 // Standalone diagnostic for the MinGW GCC 12 coroutine lowering issue.
 // It intentionally has no cardio dependency and is not part of the test suite.
 // Define CARDIO_PROBE_SEPARATE_AWAIT to check the supported expression form.
-// Copyright (c) Kouji Matsui (@kekyo@mi.kekyo.net)
-// Under MIT.
+
 #include <coroutine>
 #include <cstdio>
 #include <cstdlib>

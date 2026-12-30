@@ -2,8 +2,8 @@
 
 ## 補助関数
 
-cardioは、補助関数を提供しています。これらは既定で有効となっています。
-`CARDIO_WITH_SUPPLEMENTAL=0` で無効化出来ます。
+cardioの補助関数は既定で有効です。
+`CARDIO_WITH_SUPPLEMENTAL=0` で無効にできます。
 io_uringの補助関数は `CARDIO_WITH_LINUX_IO_URING=1` が定義されている場合にのみ使用できます。
 Win32の補助関数は `CARDIO_HAS_WIN32_HANDLE=1` が定義されている場合にのみ使用できます。
 
@@ -17,6 +17,9 @@ Win32の補助関数は `CARDIO_HAS_WIN32_HANDLE=1` が定義されている場�
 |`io_urings::submit()`|io_uringの単発operationを直接投入し、完了フィールドを返します|
 |`io_urings::read()`|io_uringの非同期read operationを投入し、読み取ったバイト数を返します|
 |`io_urings::write()`|io_uringの非同期write operationを投入し、書き込んだバイト数を返します|
+|`io_urings::write_all_and_sync()`|バッファの全量を書き込んでからファイルを同期します|
+|`io_urings::send_zc_and_wait()`|送信バッファを再利用できる時点で送信量を返します|
+|`io_urings::send_zc()`|送信量とバッファの解放通知を個別に受け取れます|
 |`io_urings::fsync()`|io_uringの非同期fsync operationを投入します|
 |`io_urings::open()`、`io_urings::close()`、`io_urings::statx()`|fdとメタデータに関するoperationを投入します|
 |`io_urings::rename()`、`io_urings::unlink()`、`io_urings::mkdir()`|パス変更operationを投入します|
