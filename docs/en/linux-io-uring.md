@@ -88,16 +88,137 @@ int main() {
   Other supplemental functions cover fsync, open/close/statx, and path mutation
   operations. See [Supplemental Functions](./helpers-and-primitives.md#supplemental-functions).
 - Path-based helpers copy path strings and keep them alive until completion.
-- In exception-enabled builds, `cancellation` can be passed to all io_uring
-  helpers.
+- In exception-enabled builds, `cancellation` can be passed to single-shot
+  helpers such as `read()` and `write()`.
   On cancellation, the returned promise is completed as a failure with
   `canceled_exception`, and a cancel request is submitted to io_uring if possible.
-  However, cancellation is best effort because native I/O side effects may
-  already have occurred.
-- When an I/O error occurs, an exception is thrown from the `promise`.
+  Native I/O may still be in progress. Keep any memory the kernel still
+  accesses alive.
+- When `read()` or `write()` fails, the `promise` throws an exception.
   This also applies when the running kernel does not support a submitted
   operation and io_uring reports a negative CQE result.
   Note that exception handling is omitted in the code example above.
+
+## Submitting independent operations together
+
+A submission queue entry (SQE) describes a request. The kernel returns its
+result in a completion queue entry (CQE). Use `submit_batch()` to submit
+independent operations in one call. For example, give each read its own
+offset when reading two regions of the same file.
+
+```cpp
+std::array<std::byte, 4096> first{}, second{};
+auto results = co_await io.submit_batch(
+    [&](io_uring_sqe* sqe) {
+      io_uring_prep_read(sqe, fd, first.data(), first.size(), 0);
+    },
+    [&](io_uring_sqe* sqe) {
+      io_uring_prep_read(sqe, fd, second.data(), second.size(), 8192);
+    });
+for (const auto& cqe : results) {
+  if (cqe.result < 0) {
+    throw std::system_error(-cqe.result, std::generic_category());
+  }
+}
+```
+
+Once every request has finished, the result is a
+`std::vector<cardio::io_uring_completion>` in input order. Each `result`
+contains the actual transfer count or a negative error code. Check the byte
+counts as well as the errors, since a successful read can be short.
+
+For a dynamic number of requests, pass a prepared array or
+`std::vector<io_uring_sqe>`. To await individual results, use
+`auto tasks = io.submit_batch_each(entries);` and `co_await tasks[i]` in
+any order. cardio copies the SQEs on submission. Keep each descriptor and
+the memory referenced by its SQE valid until that request finishes.
+
+## Running operations in order
+
+Use `submit_linked()` to [execute requests in sequence](https://man7.org/linux/man-pages/man7/io_uring_linked_requests.7.html).
+This example synchronizes a file after writing to it.
+
+```cpp
+auto results = co_await io.submit_linked(
+    [&](io_uring_sqe* sqe) {
+      io_uring_prep_write(sqe, fd, first.data(), first.size(), 0);
+    },
+    [&](io_uring_sqe* sqe) { io_uring_prep_fsync(sqe, fd, 0); });
+```
+
+An error or a short transfer can cause later operations to return
+`-ECANCELED`. Check the write count and the sync result separately.
+Earlier writes remain in effect.
+
+To write the entire buffer at the current file offset and synchronize the
+file, use `co_await cardio::io_urings::write_all_and_sync(io, fd, first);`.
+This synchronizes even for an empty buffer. Pass `IORING_FSYNC_DATASYNC`
+as the fourth argument for a data-only sync. Serialize access to the file
+offset. After a short write the helper resumes at the known position. It
+fails if it cannot determine that position, the write makes no progress,
+or the sync fails.
+
+### Requirements for batches and chains
+
+- Each request must produce exactly one CQE. cardio sets `user_data` and
+  link flags. Do not suppress successful completions.
+- The entire group must fit in the submission queue. Otherwise it fails
+  with `EBUSY` before submission. If the kernel [accepts only a prefix](https://man7.org/linux/man-pages/man3/io_uring_submit.3.html),
+  cardio collects those completions and reports `-ECANCELED` for the rest.
+- In exception-enabled builds, pass a `cancellation` signal after the SQE
+  array. An already canceled signal rejects the operation with
+  `canceled_exception`. After submission, cancellation is best effort.
+  Each submitted request retains its native result.
+- `submit_batch()`, `submit_batch_each()`, and `submit_linked()` are also
+  available with `CARDIO_WITH_SUPPLEMENTAL=0`.
+- The examples on this page use exceptions. In [exception-disabled builds](./build-options.md#exception-disabled-builds)
+  cancellation signals are ignored by these operations. Errors that require
+  an exception terminate the program.
+
+## Reusing send buffers
+
+[SEND_ZC](https://man7.org/linux/man-pages/man3/io_uring_prep_send_zc.3.html)
+can avoid copying socket data. The kernel can still reference the source
+after reporting the send count. cardio shares ownership of the storage until
+it can be reused.
+
+Use `send_zc_and_wait()` to wait for both transfer and release.
+
+```cpp
+auto data = std::make_shared<std::vector<std::byte>>(65536);
+auto sent = co_await cardio::io_urings::send_zc_and_wait(io, socket_fd, data);
+```
+
+Use `send_zc()` to obtain the send result earlier. In this example, the
+caller waits for release even when the send fails, then rethrows the error.
+
+```cpp
+auto op = cardio::io_urings::send_zc(io, socket_fd, data, {}, MSG_NOSIGNAL, true);
+std::size_t sent = 0;
+std::exception_ptr error;
+try {
+  sent = co_await op.sent();
+} catch (...) {
+  error = std::current_exception();
+}
+auto usage = co_await op.released();
+if (error) std::rethrow_exception(error);
+```
+
+- `sent()` reports the byte count for one send. To continue after a short
+  send, pass the owner and the remaining range using
+  `cardio::io_urings::send_buffer{data, std::span(*data).subspan(sent)}`.
+  Skip the same prefix if switching to an ordinary send.
+- Keep the bytes unchanged and their addresses stable until `released()`
+  completes. Release does not imply receipt by the peer.
+- The fourth argument is a cancellation signal. The fifth sets socket
+  flags and defaults to `MSG_NOSIGNAL`. Cancellation cannot undo a transfer.
+  cardio collects any required notification even if you drop the operation.
+  Shutdown can wait for this notification.
+- Set the sixth argument to `true` to request a copy report where supported.
+  `released()` then returns `send_zc_usage::zero_copy` or `copied`.
+  Without a report, the result is `unknown`. [Loopback can involve copying](https://docs.kernel.org/networking/msg_zerocopy.html#loopback).
+- Unsupported sends fail. The caller decides whether to use ordinary sends.
 
 ## Implementing Additional io_uring Operations
 
@@ -138,11 +259,11 @@ static cardio::promise<void> madvise_async(
 This pattern works well for single-shot operations that complete with one CQE
 and do not require extra `io_uring_register_*()` setup. The caller must keep
 any memory, path strings, or other pointers used by the SQE valid until the
-returned promise completes.
+native operation completes.
 
-Note: Operations that require multiple CQEs, multishot streams, linked SQEs, or
-registered buffers/files are not naturally represented by the current
-single-shot promise API.
+Do not pass operations that require multiple CQEs or linked SQEs to
+single-shot `submit()`. Multishot operations and buffer or file registration
+are unsupported.
 
 ---
 

@@ -18,6 +18,9 @@ Win32 helpers are available only when `CARDIO_HAS_WIN32_HANDLE=1` is defined.
 | `io_urings::submit()` | Submits a raw single-shot io_uring operation and returns its completion fields. |
 | `io_urings::read()` | Submits an asynchronous io_uring read operation and returns the number of bytes read. |
 | `io_urings::write()` | Submits an asynchronous io_uring write operation and returns the number of bytes written. |
+| `io_urings::write_all_and_sync()` | Writes the entire buffer and synchronizes the file. |
+| `io_urings::send_zc_and_wait()` | Returns the send count when the buffer can be reused. |
+| `io_urings::send_zc()` | Provides separate send and buffer release results. |
 | `io_urings::fsync()` | Submits an asynchronous io_uring fsync operation. |
 | `io_urings::open()`, `io_urings::close()`, `io_urings::statx()` | Submit fd and metadata operations. |
 | `io_urings::rename()`, `io_urings::unlink()`, `io_urings::mkdir()` | Submit path mutation operations. |
