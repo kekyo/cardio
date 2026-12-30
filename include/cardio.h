@@ -2395,14 +2395,20 @@ namespace internal {
 
   struct io_uring_operation_state {
     std::function<scheduled_continuation(io_uring_completion)> complete;
-    std::shared_ptr<io_uring_ring_state> ring;
+    std::weak_ptr<io_uring_ring_state> ring;
     dispatcher* owner = nullptr;
 #if CARDIO_HAS_EXCEPTIONS
     cancellation_registration cancellation_registration_;
 #endif
   };
 
+  struct io_uring_submission {
+    std::shared_ptr<io_uring_operation_state> operation;
+    ::io_uring_sqe* slot = nullptr;
+  };
+
   struct io_uring_ring_state {
+    unsigned discarded = 0;
     ::io_uring ring{};
     int event_fd = -1;
     dispatcher* owner = nullptr;
@@ -2550,43 +2556,81 @@ namespace internal {
       return rings_.empty();
     }
 
-    template <typename Prepare>
-    inline void submit_operation(
+    // The ring has a single submitter under the dispatcher lock and never
+    // uses SQPOLL. A short submit leaves its unconsumed suffix in the SQ.
+    // Replace that suffix before any later submit can issue it, then flush
+    // the inert entries separately so counts always refer to this group.
+    static inline void flush_discarded(io_uring_ring_state& ring) {
+      if (ring.discarded == 0) return;
+      const auto count = ::io_uring_submit(&ring.ring);
+      fail_if_liburing_failed(count, "cardio: flushing discarded SQEs failed");
+      ring.discarded -= static_cast<unsigned>(count);
+      if (ring.discarded != 0) {
+        fail_system_error(EBUSY, "cardio: io_uring SQ is busy");
+      }
+    }
+
+    inline void submit_operations(
         dispatcher* owner,
-        std::shared_ptr<io_uring_ring_state> ring,
-        std::shared_ptr<io_uring_operation_state> operation,
-        Prepare prepare) {
+        const std::shared_ptr<io_uring_ring_state>& ring,
+        std::span<const ::io_uring_sqe> entries,
+        std::span<io_uring_submission> requests) {
       if (ring->owner != nullptr && ring->owner != owner) {
         fail_logic_error(
             "cardio: io_uring is already attached to another dispatcher");
       }
-
-      auto* sqe = ::io_uring_get_sqe(&ring->ring);
-      if (sqe == nullptr) {
-        fail_if_liburing_failed(
-            ::io_uring_submit(&ring->ring), "cardio: io_uring_submit failed");
-        sqe = ::io_uring_get_sqe(&ring->ring);
-      }
-      if (sqe == nullptr) {
+      flush_discarded(*ring);
+      if (::io_uring_sq_space_left(&ring->ring) < entries.size()) {
         fail_system_error(EBUSY, "cardio: io_uring SQ is full");
       }
 
-      prepare(sqe);
-      ::io_uring_sqe_set_data(sqe, operation.get());
-
-      ring->owner = owner;
-      operation->owner = owner;
-      operation->ring = ring;
-      ring->operations.push_back(operation);
+      // Finish all potentially throwing bookkeeping before reserving SQEs.
+      const auto previous = ring->operations.size();
       if (!contains_ring(rings_, ring)) {
         rings_.push_back(ring);
       }
-
-      const auto result = ::io_uring_submit(&ring->ring);
-      if (result < 0) {
-        (void)take_operation(ring, operation.get());
+#if CARDIO_HAS_EXCEPTIONS
+      try {
+#endif
+        ring->operations.resize(previous + requests.size());
+#if CARDIO_HAS_EXCEPTIONS
+      } catch (...) {
         remove_empty_rings();
-        fail_liburing_error(result, "cardio: io_uring_submit failed");
+        throw;
+      }
+#endif
+      ring->owner = owner;
+      for (std::size_t i = 0; i < requests.size(); ++i) {
+        auto& request = requests[i];
+        auto& operation = request.operation;
+        operation->owner = owner;
+        operation->ring = ring;
+        ring->operations[previous + i] = operation;
+        request.slot = ::io_uring_get_sqe(&ring->ring);
+        *request.slot = entries[i];
+        ::io_uring_sqe_set_data(request.slot, operation.get());
+      }
+
+      const auto count = ::io_uring_submit(&ring->ring);
+      const auto accepted = count > 0 ? static_cast<unsigned>(count) : 0u;
+      if (accepted == requests.size()) return;
+
+      ring->discarded = static_cast<unsigned>(requests.size()) - accepted;
+      for (std::size_t i = accepted; i < requests.size(); ++i) {
+        auto& request = requests[i];
+        ::io_uring_prep_nop(request.slot);
+        ::io_uring_sqe_set_data(request.slot, nullptr);
+        request.operation->ring.reset();
+        request.operation->owner = nullptr;
+        if (accepted) {
+          // Results are not observable by callers until submit returns.
+          (void)request.operation->complete({-ECANCELED, 0});
+        }
+      }
+      ring->operations.resize(previous + accepted);
+      if (!accepted) {
+        remove_empty_rings();
+        fail_liburing_error(count < 0 ? count : -EIO, "cardio: io_uring_submit failed");
       }
     }
 
@@ -2594,51 +2638,22 @@ namespace internal {
     inline bool submit_cancel_operation(
         dispatcher* owner,
         const std::shared_ptr<io_uring_operation_state>& operation) {
-      if (!operation || operation->owner != owner || !operation->ring) {
+      if (!operation || operation->owner != owner) return false;
+      auto ring = operation->ring.lock();
+      if (!ring || ring->owner != owner ||
+          !contains_operation(ring, operation.get())) {
         return false;
       }
 
-      auto ring = operation->ring;
-      if (ring->owner != owner || !contains_operation(ring, operation.get())) {
-        return false;
-      }
-
-      auto cancel_operation =
-          std::make_shared<internal::io_uring_operation_state>();
-      cancel_operation->complete =
-          [](io_uring_completion) noexcept -> scheduled_continuation {
-        return {};
+      auto cancel = io_uring_submission{};
+      cancel.operation = std::make_shared<io_uring_operation_state>();
+      // Keep the target's user_data unique until the cancel CQE arrives.
+      cancel.operation->complete = [operation](io_uring_completion) noexcept {
+        return scheduled_continuation{};
       };
-
-      auto* sqe = ::io_uring_get_sqe(&ring->ring);
-      if (sqe == nullptr) {
-        const auto submit_result = ::io_uring_submit(&ring->ring);
-        if (submit_result < 0) {
-          return false;
-        }
-        sqe = ::io_uring_get_sqe(&ring->ring);
-      }
-      if (sqe == nullptr) {
-        return false;
-      }
-
-      ::io_uring_prep_cancel(sqe, operation.get(), 0);
-      ::io_uring_sqe_set_data(sqe, cancel_operation.get());
-
-      cancel_operation->owner = owner;
-      cancel_operation->ring = ring;
-      ring->operations.push_back(cancel_operation);
-      if (!contains_ring(rings_, ring)) {
-        rings_.push_back(ring);
-      }
-
-      const auto result = ::io_uring_submit(&ring->ring);
-      if (result < 0) {
-        (void)take_operation(ring, cancel_operation.get());
-        remove_empty_rings();
-        return false;
-      }
-
+      auto sqe = ::io_uring_sqe{};
+      ::io_uring_prep_cancel(&sqe, operation.get(), 0);
+      submit_operations(owner, ring, {&sqe, 1}, {&cancel, 1});
       return true;
     }
 #endif
@@ -4155,16 +4170,14 @@ private:
 #endif
 
 #if CARDIO_WITH_LINUX_IO_URING
-  template <typename Prepare>
-  inline void submit_io_uring_operation(
-      std::shared_ptr<internal::io_uring_ring_state> ring,
-      std::shared_ptr<internal::io_uring_operation_state> operation,
-      Prepare prepare) {
+  inline void submit_io_uring_operations(
+      const std::shared_ptr<internal::io_uring_ring_state>& ring,
+      std::span<const ::io_uring_sqe> entries,
+      std::span<internal::io_uring_submission> requests) {
     auto notify_native_wait = false;
     {
       auto lock = std::lock_guard<::cardio::internal::mutex>(mutex_);
-      io_uring_waits_.submit_operation(
-          this, std::move(ring), std::move(operation), prepare);
+      io_uring_waits_.submit_operations(this, ring, entries, requests);
       notify_native_wait = should_notify_native_wait_from_current_thread();
     }
     condition_.notify_one();
@@ -10237,8 +10250,10 @@ private:
       }
 #endif
 
-      current.submit_io_uring_operation(
-          state_, std::move(operation), std::move(prepare));
+      auto sqe = ::io_uring_sqe{};
+      prepare(&sqe);
+      auto request = internal::io_uring_submission{operation};
+      current.submit_io_uring_operations(state_, {&sqe, 1}, {&request, 1});
       return result;
 #if CARDIO_HAS_EXCEPTIONS
     } catch (...) {

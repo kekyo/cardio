@@ -28,6 +28,16 @@
 //-----------------------------------------------------------------------------------------------
 
 #if CARDIO_WITH_LINUX_IO_URING
+static bool fail_next_submit;
+static unsigned submissions;
+
+extern "C" int __real_io_uring_submit(::io_uring*);
+extern "C" int __wrap_io_uring_submit(::io_uring* ring) {
+  ++submissions;
+  if (std::exchange(fail_next_submit, false)) return -EIO;
+  return __real_io_uring_submit(ring);
+}
+
 struct temp_file {
   std::string path;
   int fd = -1;
@@ -464,6 +474,33 @@ static void path_mutation_helpers_update_filesystem() {
 
 //-----------------------------------------------------------------------------------------------
 
+static void failed_preparation_or_submission_does_not_leak_a_write() {
+  test_dispatcher_host dispatcher;
+  cardio::io_uring io(2);
+  auto file = make_temp_file("unchanged");
+  for (bool fail_submission : {false, true}) {
+    fail_next_submit = fail_submission;
+    auto failed = cardio::io_urings::submit(io, [&](::io_uring_sqe* sqe) {
+      ::io_uring_prep_write(sqe, file.fd, "lost", 4, 0);
+      if (!fail_submission) throw std::runtime_error("prepare");
+    });
+    CHECK(failed.is_ready());
+    try {
+      (void)failed.try_result();
+      CHECK(false);
+    } catch (const std::system_error& error) {
+      CHECK(fail_submission);
+      CHECK_EQ(error.code().value(), EIO);
+    } catch (const std::runtime_error&) {
+      CHECK(!fail_submission);
+    }
+    auto next = cardio::io_urings::submit(io, ::io_uring_prep_nop);
+    dispatcher.park();
+    CHECK_EQ(next.try_result()->result, 0);
+    CHECK_EQ(read_file_contents(file.fd), "unchanged");
+  }
+}
+
 static void submit_io_uring_returns_completion_fields() {
   test_dispatcher_host dispatcher;
   cardio::io_uring io;
@@ -609,6 +646,7 @@ int main() {
   statx_helper_reads_file_metadata();
   open_and_close_helpers_manage_file_descriptors();
   path_mutation_helpers_update_filesystem();
+  failed_preparation_or_submission_does_not_leak_a_write();
   submit_io_uring_returns_completion_fields();
   submit_converts_completion_result();
   submit_io_uring_with_already_canceled_signal_fails();

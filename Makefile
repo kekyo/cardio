@@ -243,7 +243,7 @@ $(PRIMITIVES_DISABLED_TEST_BIN): $(PRIMITIVES_DISABLED_TEST_SRC) include/cardio.
 	$(CXX) $(CXXOPT) $(PRIMITIVES_DISABLED_CXXFLAGS) $< -o $@ $(LDLIBS)
 
 $(IO_URING_TEST_BIN): $(IO_URING_TEST_SRC) include/cardio.h tests/test_helpers.h Makefile | $(BUILD_DIR)
-	$(CXX) $(CXXOPT) $(IO_URING_CXXFLAGS) $< -o $@ $(IO_URING_LDLIBS)
+	$(CXX) $(CXXOPT) $(IO_URING_CXXFLAGS) $< -o $@ -Wl,--wrap=io_uring_submit $(IO_URING_LDLIBS)
 
 ifeq ($(UNAME_S),Linux)
 .PHONY: bench-io-uring
