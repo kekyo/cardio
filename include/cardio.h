@@ -350,11 +350,8 @@ namespace internal {
         }
       }
     }
-    template <typename Predicate>
-    inline void wait(std::unique_lock<mutex>& lock, Predicate predicate) {
-      while (!predicate()) {
-        wait_for(lock, INFINITE);
-      }
+    inline void wait(std::unique_lock<mutex>& lock) {
+      wait_for(lock, INFINITE);
     }
     inline void wait_until(
         std::unique_lock<mutex>& lock,
@@ -452,6 +449,48 @@ namespace internal {
   }
 #endif
 #endif
+
+  // Group completion can be reported while an io_uring dispatcher holds its
+  // queue lock. A notifier must not acquire that lock, even on another host.
+  // Serialize notifications with the final predicate check and entry into
+  // wait instead. Always release the wait lock before retaking the queue lock.
+  class dispatcher_condition {
+  private:
+    mutex mutex_;
+    condition_variable condition_;
+
+  public:
+    inline void notify_one() noexcept {
+      auto lock = std::lock_guard<mutex>(mutex_);
+      condition_.notify_one();
+    }
+
+    inline void notify_all() noexcept {
+      auto lock = std::lock_guard<mutex>(mutex_);
+      condition_.notify_all();
+    }
+
+    template <typename Predicate>
+    inline void wait(
+        std::unique_lock<mutex>& queue_lock, Predicate ready,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
+      while (true) {
+        {
+          auto wait_lock = std::unique_lock<mutex>(mutex_);
+          if (ready()) return;
+          queue_lock.unlock();
+          if (deadline) {
+            condition_.wait_until(wait_lock, *deadline);
+          } else {
+            condition_.wait(wait_lock);
+          }
+        }
+        queue_lock.lock();
+        // A timer change also wakes us. Let park recompute the deadline.
+        if (deadline) return;
+      }
+    }
+  };
 }  // namespace internal
 
 //-----------------------------------------------------------------------------------------------
@@ -3257,7 +3296,7 @@ private:
   dispatcher_group* group_ = nullptr;
   std::shared_ptr<internal::dispatcher_lifetime> lifetime_;
   ::cardio::internal::mutex mutex_;
-  ::cardio::internal::condition_variable condition_;
+  ::cardio::internal::dispatcher_condition condition_;
   struct work_item {
     std::coroutine_handle<> continuation;
     std::function<void()> callback;
@@ -4617,7 +4656,9 @@ inline void dispatcher::park_native(shutdown_mode mode, park_policy policy) {
             if (*timer_deadline <= std::chrono::steady_clock::now()) {
               break;
             }
-            condition_.wait_until(lock, *timer_deadline);
+            condition_.wait(lock, [this, mode] {
+              return group_->should_exit(mode);
+            }, timer_deadline);
           } else {
             condition_.wait(lock, [this, mode] {
               return !queue_.empty() || !timer_waits_.empty() || group_->should_exit(mode);

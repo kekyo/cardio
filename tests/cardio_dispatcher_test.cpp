@@ -16,6 +16,10 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <version>
+#if defined(__cpp_lib_barrier)
+#include <barrier>
+#endif
 
 //-----------------------------------------------------------------------------------------------
 
@@ -276,6 +280,40 @@ static void empty_dispatcher_returns() {
 
   dispatcher.park();
 }
+
+//-----------------------------------------------------------------------------------------------
+
+#if defined(__cpp_lib_barrier)
+static void last_promise_wakes_worker_entering_park() {
+  cardio::dispatcher_group group;
+  test_dispatcher_host primary(group);
+  test_dispatcher_host secondary(group);
+  constexpr auto rounds = 10000;
+  auto rendezvous = std::barrier(2);
+  auto finished = std::atomic<bool>{false};
+  auto watchdog = std::thread([&] { CHECK(wait_until_true(finished)); });
+  auto worker = std::thread([&] {
+    cardio::set_current_dispatcher(&secondary);
+    for (auto i = 0; i < rounds; ++i) {
+      rendezvous.arrive_and_wait();
+      secondary.park();
+      rendezvous.arrive_and_wait();
+    }
+  });
+
+  for (auto i = 0; i < rounds; ++i) {
+    // Race the final completion against park(). Do not create another
+    // promise until the worker has observed the empty group and returned.
+    cardio::promise_source<void> pending;
+    rendezvous.arrive_and_wait();
+    pending.resolve();
+    rendezvous.arrive_and_wait();
+  }
+  worker.join();
+  finished.store(true);
+  watchdog.join();
+}
+#endif
 
 //-----------------------------------------------------------------------------------------------
 
@@ -814,6 +852,9 @@ int main() {
   dispatcher_not_throws_unhandled_exception_without_callback();
   dispatcher_logs_non_standard_unhandled_exception_without_callback();
   empty_dispatcher_returns();
+#if defined(__cpp_lib_barrier)
+  last_promise_wakes_worker_entering_park();
+#endif
   manual_group_keeps_park_running_after_work_becomes_empty();
   gentle_shutdown_drains_queued_callbacks();
   immediate_shutdown_exits_without_draining_queued_callbacks();
