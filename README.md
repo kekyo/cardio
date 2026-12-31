@@ -140,6 +140,14 @@ Under MIT.
 
 ## History
 
+- 1.7.0
+  - Fixed a race that could leave `park()` blocked indefinitely when another thread completed
+    the last promise in the dispatcher group or called `shutdown()`.
+- 1.6.0
+  - Added support for batching independent Linux `io_uring` requests and linking requests to run in sequence.
+  - Added `write_all_and_sync()` to handle short writes and sync the file after writing the entire buffer.
+  - Added `send_zc()` and `send_zc_and_wait()` for zero-copy sends. You can await the send result
+    and buffer release separately or together.
 - 1.5.0
   - Added experimental macOS and iOS support, including file descriptor waits with `poll()` and `kqueue`.
     Core Foundation dispatchers can run continuations on AppKit and UIKit event loops.
